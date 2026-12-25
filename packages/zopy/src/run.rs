@@ -11,7 +11,7 @@ use pyo3::IntoPyObjectExt;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::node::{
-    Catchall, Check, CheckKind, Node, NodeKind, NumKind, OverwriteOp, RecordMode, Rung,
+    Catchall, Check, CheckKind, Field, Node, NodeKind, NumKind, OverwriteOp, RecordMode, Rung,
 };
 
 /// Python callables and classes the engine needs.
@@ -693,8 +693,9 @@ impl Engine {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn parse_kind<'py>(
+    /// The kinds without schemas inside.
+    #[inline(never)]
+    fn parse_leaf<'py>(
         &self,
         id: usize,
         node: &Node,
@@ -899,523 +900,6 @@ impl Engine {
                     .push(st);
                 Ok(value)
             }
-            NodeKind::Array { element } => {
-                if !(value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>()) {
-                    invalid_type(id, "array", &value, st)?;
-                    return Ok(value);
-                }
-                let saved_missing = std::mem::replace(&mut st.missing, false);
-                let mut out = Vec::with_capacity(value.len()?);
-                if let Ok(list) = value.cast::<PyList>() {
-                    let element_node = &self.nodes[*element];
-                    for (i, item) in list.iter().enumerate() {
-                        if Self::quick_ok(element_node, &item) {
-                            out.push(item);
-                            continue;
-                        }
-                        st.path.push(PathSeg::Index(i));
-                        let r = self.run_node(*element, item, st);
-                        st.path.pop();
-                        out.push(r?);
-                    }
-                } else {
-                    for (i, item) in value.try_iter()?.enumerate() {
-                        st.path.push(PathSeg::Index(i));
-                        let r = self.run_node(*element, item?, st);
-                        st.path.pop();
-                        out.push(r?);
-                    }
-                }
-                st.missing = saved_missing;
-                Ok(PyList::new(py, out)?.into_any())
-            }
-            NodeKind::Tuple {
-                items,
-                optional,
-                rest,
-            } => {
-                if !(value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>()) {
-                    invalid_type(id, "tuple", &value, st)?;
-                    return Ok(value);
-                }
-                let input: Vec<Bound<'py, PyAny>> = value.try_iter()?.collect::<PyResult<_>>()?;
-                let optional_tail = optional.iter().rev().take_while(|o| **o).count();
-                if input.len() > items.len() && rest.is_none() {
-                    Issue::new(st, id, "too_big", &value, true)
-                        .f("origin", "array")?
-                        .f("maximum", items.len())?
-                        .f("inclusive", true)?
-                        .push(st);
-                }
-                if input.len() < items.len() - optional_tail {
-                    Issue::new(st, id, "too_small", &value, true)
-                        .f("origin", "array")?
-                        .f("minimum", items.len() - optional_tail)?
-                        .f("inclusive", true)?
-                        .push(st);
-                    return Ok(value);
-                }
-                let mut out = Vec::with_capacity(input.len());
-                let saved_missing = std::mem::replace(&mut st.missing, false);
-                for (i, item_node) in items.iter().enumerate() {
-                    st.path.push(PathSeg::Index(i));
-                    let r = if i < input.len() {
-                        st.missing = false;
-                        self.run_node(*item_node, input[i].clone(), st)
-                    } else if optional[i] {
-                        st.path.pop();
-                        continue;
-                    } else {
-                        st.missing = true;
-                        let r = self.run_node(*item_node, py.None().into_bound(py), st);
-                        st.missing = false;
-                        r
-                    };
-                    st.path.pop();
-                    out.push(r?);
-                }
-                if let Some(rest) = rest {
-                    for (i, item) in input.iter().enumerate().skip(items.len()) {
-                        st.path.push(PathSeg::Index(i));
-                        let r = self.run_node(*rest, item.clone(), st);
-                        st.path.pop();
-                        out.push(r?);
-                    }
-                }
-                st.missing = saved_missing;
-                Ok(PyTuple::new(py, out)?.into_any())
-            }
-            NodeKind::Object {
-                fields,
-                catchall,
-                cls,
-            } => {
-                let Some(input) = self.as_mapping(&value, st)? else {
-                    invalid_type(id, "object", &value, st)?;
-                    return Ok(value);
-                };
-                let dict = input.cast::<PyDict>().ok();
-                let out = PyDict::new(py);
-                let start = st.issues.len();
-                let saved_missing = std::mem::replace(&mut st.missing, false);
-                let mut present_fields = 0usize;
-                for field in fields {
-                    let name = field.name.bind(py);
-                    let present = match dict {
-                        Some(d) => d.get_item(name)?,
-                        None => {
-                            if input.contains(name)? {
-                                Some(input.get_item(name)?)
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    if let Some(child) = &present {
-                        present_fields += 1;
-                        if Self::quick_ok(&self.nodes[field.node], child) {
-                            out.set_item(name, child)?;
-                            continue;
-                        }
-                    }
-                    let missing = present.is_none();
-                    if missing && field.optin == Rung::Optional && field.optout_optional {
-                        continue;
-                    }
-                    let child = present.unwrap_or_else(|| py.None().into_bound(py));
-                    st.path.push(PathSeg::Key(name.clone().into_any()));
-                    st.missing = missing;
-                    let r = self.run_node(field.node, child, st);
-                    st.missing = false;
-                    st.path.pop();
-                    let r = r?;
-                    if missing && r.is_none() {
-                        continue;
-                    }
-                    out.set_item(name, r)?;
-                }
-                // Every input key is a field when the counts match, so most inputs skip the scan.
-                if !matches!(catchall, Catchall::Strip) && input.len()? != present_fields {
-                    let is_field = |key: &Bound<'py, PyAny>| {
-                        key.cast::<PyString>()
-                            .ok()
-                            .and_then(|k| k.to_str().ok())
-                            .is_some_and(|k| fields.iter().any(|f| f.key == k))
-                    };
-                    let mut extra: Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> = Vec::new();
-                    if let Some(d) = dict {
-                        for (key, v) in d.iter() {
-                            if !is_field(&key) {
-                                extra.push((key, v));
-                            }
-                        }
-                    } else {
-                        for item in input.items()?.iter() {
-                            let key = item.get_item(0)?;
-                            if !is_field(&key) {
-                                extra.push((key, item.get_item(1)?));
-                            }
-                        }
-                    }
-                    if !extra.is_empty() {
-                        match catchall {
-                            Catchall::Strict => {
-                                let keys = PyList::new(py, extra.iter().map(|(k, _)| k))?;
-                                Issue::new(st, id, "unrecognized_keys", &value, false)
-                                    .f("keys", keys)?
-                                    .push(st);
-                            }
-                            Catchall::Loose => {
-                                for (k, v) in extra {
-                                    out.set_item(k, v)?;
-                                }
-                            }
-                            Catchall::Schema(node) => {
-                                for (k, v) in extra {
-                                    st.path.push(PathSeg::Key(k.clone()));
-                                    let r = self.run_node(*node, v, st);
-                                    st.path.pop();
-                                    out.set_item(k, r?)?;
-                                }
-                            }
-                            Catchall::Strip => {}
-                        }
-                    }
-                }
-                st.missing = saved_missing;
-                match cls {
-                    // Same result as ``Object._from_dict``, without a Python call per object. An
-                    // aborted object stays a dict (as in the Python engine): its value is discarded.
-                    Some(cls) if !st.aborted(start) => {
-                        let instance = self.helpers.object_new.bind(py).call1((cls.bind(py),))?;
-                        self.helpers.object_setattr.bind(py).call1((
-                            &instance,
-                            pyo3::intern!(py, "__dict__"),
-                            out,
-                        ))?;
-                        Ok(instance)
-                    }
-                    _ => Ok(out.into_any()),
-                }
-            }
-            NodeKind::Record {
-                key,
-                value: value_node,
-                mode,
-                exhaustive,
-            } => {
-                let Some(input) = self.as_mapping(&value, st)? else {
-                    invalid_type(id, "record", &value, st)?;
-                    return Ok(value);
-                };
-                let out = PyDict::new(py);
-                let saved_missing = std::mem::replace(&mut st.missing, false);
-                let enum_type = self.helpers.enum_type.bind(py);
-                if let (Some(values), false) = (exhaustive, *mode == RecordMode::Partial) {
-                    for k in values {
-                        let k = k.bind(py);
-                        let present = input.contains(k)?;
-                        let child = if present {
-                            input.get_item(k)?
-                        } else {
-                            py.None().into_bound(py)
-                        };
-                        st.path.push(PathSeg::Key(k.clone()));
-                        st.missing = !present;
-                        let r = self.run_node(*value_node, child, st);
-                        st.missing = false;
-                        st.path.pop();
-                        let r = r?;
-                        if !present && r.is_none() {
-                            continue;
-                        }
-                        out.set_item(k, r)?;
-                    }
-                    let mut extra = Vec::new();
-                    for item in input.items()?.iter() {
-                        let k = item.get_item(0)?;
-                        let mut known = false;
-                        for v in values {
-                            if literal_equal(&k, v.bind(py), enum_type)? {
-                                known = true;
-                                break;
-                            }
-                        }
-                        if !known {
-                            extra.push((k, item.get_item(1)?));
-                        }
-                    }
-                    if !extra.is_empty() {
-                        if *mode == RecordMode::Loose {
-                            for (k, v) in extra {
-                                out.set_item(k, v)?;
-                            }
-                        } else {
-                            let keys = PyList::new(py, extra.iter().map(|(k, _)| k))?;
-                            Issue::new(st, id, "unrecognized_keys", &value, false)
-                                .f("keys", keys)?
-                                .push(st);
-                        }
-                    }
-                    st.missing = saved_missing;
-                    return Ok(out.into_any());
-                }
-                let entries: Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> =
-                    if let Ok(d) = value.cast::<PyDict>() {
-                        d.iter().collect()
-                    } else {
-                        input
-                            .items()?
-                            .iter()
-                            .map(|item| Ok((item.get_item(0)?, item.get_item(1)?)))
-                            .collect::<PyResult<_>>()?
-                    };
-                let (key_node, value_node_ref) = (&self.nodes[*key], &self.nodes[*value_node]);
-                for (k, v) in entries {
-                    if Self::quick_ok(key_node, &k) && Self::quick_ok(value_node_ref, &v) {
-                        out.set_item(&k, &v)?;
-                        continue;
-                    }
-                    // Key issues are collected apart (as in a forked state) without cloning the path.
-                    let before = st.issues.len();
-                    let key_out = self.run_node(*key, k.clone(), st)?;
-                    if st.issues.len() != before {
-                        let key_issues = st.issues.split_off(before);
-                        if *mode == RecordMode::Loose {
-                            out.set_item(&k, &v)?;
-                            continue;
-                        }
-                        let nested = issues_to_list(py, &key_issues, &st.issue_type, &self.nodes)?;
-                        Issue::new(st, id, "invalid_key", &k, false)
-                            .f("origin", "record")?
-                            .f("issues", nested)?
-                            .extra_path(&k)
-                            .push(st);
-                        out.set_item(&k, &v)?;
-                        continue;
-                    }
-                    st.path.push(PathSeg::Key(k.clone()));
-                    let r = self.run_node(*value_node, v, st);
-                    st.path.pop();
-                    out.set_item(key_out, r?)?;
-                }
-                st.missing = saved_missing;
-                Ok(out.into_any())
-            }
-            NodeKind::Map {
-                key,
-                value: value_node,
-            } => {
-                let Some(input) = self.as_mapping(&value, st)? else {
-                    invalid_type(id, "map", &value, st)?;
-                    return Ok(value);
-                };
-                let out = PyDict::new(py);
-                let saved_missing = std::mem::replace(&mut st.missing, false);
-                for item in input.items()?.iter() {
-                    let k = item.get_item(0)?;
-                    let v = item.get_item(1)?;
-                    st.path.push(PathSeg::Key(k.clone()));
-                    let mut key_state = st.fork();
-                    let key_out = self.run_node(*key, k.clone(), &mut key_state);
-                    let mut value_state = st.fork();
-                    let value_out = self.run_node(*value_node, v, &mut value_state);
-                    st.path.pop();
-                    let (key_out, value_out) = (key_out?, value_out?);
-                    if !key_state.issues.is_empty() {
-                        let nested =
-                            issues_to_list(py, &key_state.issues, &st.issue_type, &self.nodes)?;
-                        Issue::new(st, id, "invalid_key", &value, false)
-                            .f("origin", "map")?
-                            .f("issues", nested)?
-                            .extra_path(&k)
-                            .push(st);
-                    }
-                    let value_ok = value_state.issues.is_empty();
-                    st.merge(value_state);
-                    if key_state.issues.is_empty() && value_ok {
-                        out.set_item(key_out, value_out)?;
-                    }
-                }
-                st.missing = saved_missing;
-                Ok(out.into_any())
-            }
-            NodeKind::Set { value: value_node } => {
-                let is_frozen = value.is_instance_of::<PyFrozenSet>();
-                if !(value.is_instance_of::<PySet>() || is_frozen) {
-                    invalid_type(id, "set", &value, st)?;
-                    return Ok(value);
-                }
-                let mut out = Vec::new();
-                for item in value.try_iter()? {
-                    let mut sub = st.fork();
-                    let r = self.run_node(*value_node, item?, &mut sub)?;
-                    if sub.issues.is_empty() {
-                        out.push(r);
-                    } else {
-                        let nested = issues_to_list(py, &sub.issues, &st.issue_type, &self.nodes)?;
-                        Issue::new(st, id, "invalid_element", &value, false)
-                            .f("origin", "set")?
-                            .f("issues", nested)?
-                            .push(st);
-                    }
-                }
-                if is_frozen {
-                    Ok(PyFrozenSet::new(py, out.iter())?.into_any())
-                } else {
-                    Ok(PySet::new(py, out.iter())?.into_any())
-                }
-            }
-            NodeKind::Union { options, exclusive } => {
-                self.run_union(id, options, *exclusive, value, st)
-            }
-            NodeKind::Discriminated {
-                disc,
-                options,
-                all,
-                fallback,
-            } => {
-                let Some(input) = self.as_mapping(&value, st)? else {
-                    invalid_type(id, "object", &value, st)?;
-                    return Ok(value);
-                };
-                let disc = disc.bind(py);
-                let disc_value = if input.contains(disc)? {
-                    input.get_item(disc)?
-                } else {
-                    py.None().into_bound(py)
-                };
-                let enum_type = self.helpers.enum_type.bind(py);
-                for (values, option) in options {
-                    for v in values {
-                        if literal_equal(&disc_value, v.bind(py), enum_type)? {
-                            st.missing = false;
-                            return self.run_node(*option, value, st);
-                        }
-                    }
-                }
-                if *fallback {
-                    let ids: Vec<usize> = options.iter().map(|(_, o)| *o).collect();
-                    return self.run_union(id, &ids, false, value, st);
-                }
-                Issue::new(st, id, "invalid_union", &value, false)
-                    .f("errors", PyList::empty(py))?
-                    .f("note", "No matching discriminator")?
-                    .f("discriminator", disc)?
-                    .f("options", PyList::new(py, all.iter())?)?
-                    .extra_path(&disc.clone().into_any())
-                    .push(st);
-                Ok(value)
-            }
-            NodeKind::Optional {
-                inner,
-                exact,
-                defaulted,
-            } => {
-                if !*exact && value.is_none() && !*defaulted {
-                    return Ok(value);
-                }
-                self.run_node(*inner, value, st)
-            }
-            NodeKind::Nullable { inner, defaulted } => {
-                if value.is_none() && !*defaulted {
-                    return Ok(value);
-                }
-                self.run_node(*inner, value, st)
-            }
-            NodeKind::NonOptional { inner } => {
-                let start = st.issues.len();
-                let r = self.run_node(*inner, value, st)?;
-                if r.is_none() && st.issues.len() == start {
-                    invalid_type(id, "nonoptional", &r, st)?;
-                }
-                Ok(r)
-            }
-            NodeKind::Default {
-                inner,
-                value: default,
-                callable,
-                prefault,
-            } => {
-                if st.backward {
-                    return self.run_node(*inner, value, st);
-                }
-                let resolve = |py: Python<'py>| -> PyResult<Bound<'py, PyAny>> {
-                    if *callable {
-                        default.bind(py).call0()
-                    } else {
-                        Ok(default.bind(py).clone())
-                    }
-                };
-                if *prefault {
-                    let input = if value.is_none() { resolve(py)? } else { value };
-                    return self.run_node(*inner, input, st);
-                }
-                if value.is_none() {
-                    return resolve(py);
-                }
-                let r = self.run_node(*inner, value, st)?;
-                if r.is_none() {
-                    return resolve(py);
-                }
-                Ok(r)
-            }
-            NodeKind::Catch {
-                inner,
-                value: catch,
-                callable,
-            } => {
-                if st.backward {
-                    return self.run_node(*inner, value, st);
-                }
-                let mut sub = st.fork();
-                let r = self.run_node(*inner, value.clone(), &mut sub)?;
-                if sub.issues.is_empty() {
-                    return Ok(r);
-                }
-                if *callable {
-                    let nested = issues_to_list(py, &sub.issues, &st.issue_type, &self.nodes)?;
-                    return self.helpers.catch_value.bind(py).call1((
-                        catch.bind(py),
-                        nested,
-                        &value,
-                    ));
-                }
-                Ok(catch.bind(py).clone())
-            }
-            NodeKind::Pipe { left, right } => {
-                let (first, second) = if st.backward {
-                    (*right, *left)
-                } else {
-                    (*left, *right)
-                };
-                let start = st.issues.len();
-                let r = self.run_node(first, value, st)?;
-                if st.stop_pipe(start) {
-                    return Ok(r);
-                }
-                self.run_node(second, r, st)
-            }
-            NodeKind::Codec {
-                left,
-                right,
-                decode,
-                encode,
-            } => {
-                // Forward (parse / decode): in_ -> decode -> out. Backward (encode): the reverse.
-                let (first, second, convert) = if st.backward {
-                    (*right, *left, encode)
-                } else {
-                    (*left, *right, decode)
-                };
-                let start = st.issues.len();
-                let r = self.run_node(first, value, st)?;
-                if st.stop_pipe(start) {
-                    return Ok(r);
-                }
-                let converted = convert.bind(py).call1((r,))?;
-                self.run_node(second, converted, st)
-            }
             NodeKind::StringBool {
                 truthy,
                 falsy,
@@ -1460,7 +944,657 @@ impl Engine {
                 Ok(value)
             }
             NodeKind::Python => self.py_fallback(id, &value, st),
+            _ => unreachable!("parsed by `parse_kind`"),
         }
+    }
+
+    /// Runs once for every level of a value, so the stack it needs adds up: the kinds with a loop have a
+    /// function of their own, and the ones without schemas inside share [`Engine::parse_leaf`].
+    fn parse_kind<'py>(
+        &self,
+        id: usize,
+        node: &Node,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        match &node.kind {
+            NodeKind::Array { element } => self.parse_array(id, *element, value, st),
+            NodeKind::Tuple {
+                items,
+                optional,
+                rest,
+            } => self.parse_tuple(id, items, optional, *rest, value, st),
+            NodeKind::Object {
+                fields,
+                catchall,
+                cls,
+            } => self.parse_object(id, fields, catchall, cls.as_ref(), value, st),
+            NodeKind::Record {
+                key,
+                value: value_node,
+                mode,
+                exhaustive,
+            } => self.parse_record(
+                id,
+                *key,
+                *value_node,
+                *mode,
+                exhaustive.as_deref(),
+                value,
+                st,
+            ),
+            NodeKind::Map {
+                key,
+                value: value_node,
+            } => self.parse_map(id, *key, *value_node, value, st),
+            NodeKind::Set { value: value_node } => self.parse_set(id, *value_node, value, st),
+            NodeKind::Union { options, exclusive } => {
+                self.run_union(id, options, *exclusive, value, st)
+            }
+            NodeKind::Discriminated {
+                disc,
+                options,
+                all,
+                fallback,
+            } => self.parse_discriminated(id, disc, options, all, *fallback, value, st),
+            NodeKind::Optional {
+                inner,
+                exact,
+                defaulted,
+            } => {
+                if !*exact && value.is_none() && !*defaulted {
+                    return Ok(value);
+                }
+                self.run_node(*inner, value, st)
+            }
+            NodeKind::Nullable { inner, defaulted } => {
+                if value.is_none() && !*defaulted {
+                    return Ok(value);
+                }
+                self.run_node(*inner, value, st)
+            }
+            NodeKind::NonOptional { inner } => {
+                let start = st.issues.len();
+                let r = self.run_node(*inner, value, st)?;
+                if r.is_none() && st.issues.len() == start {
+                    invalid_type(id, "nonoptional", &r, st)?;
+                }
+                Ok(r)
+            }
+            NodeKind::Default {
+                inner,
+                value: default,
+                callable,
+                prefault,
+            } => self.parse_default(*inner, default, *callable, *prefault, value, st),
+            NodeKind::Catch {
+                inner,
+                value: catch,
+                callable,
+            } => self.parse_catch(*inner, catch, *callable, value, st),
+            NodeKind::Pipe { left, right } => {
+                let (first, second) = if st.backward {
+                    (*right, *left)
+                } else {
+                    (*left, *right)
+                };
+                let start = st.issues.len();
+                let r = self.run_node(first, value, st)?;
+                if st.stop_pipe(start) {
+                    return Ok(r);
+                }
+                self.run_node(second, r, st)
+            }
+            NodeKind::Codec {
+                left,
+                right,
+                decode,
+                encode,
+            } => {
+                // Forward (parse / decode): in_ -> decode -> out. Backward (encode): the reverse.
+                let (first, second, convert) = if st.backward {
+                    (*right, *left, encode)
+                } else {
+                    (*left, *right, decode)
+                };
+                let start = st.issues.len();
+                let r = self.run_node(first, value, st)?;
+                if st.stop_pipe(start) {
+                    return Ok(r);
+                }
+                let converted = convert.bind(py).call1((r,))?;
+                self.run_node(second, converted, st)
+            }
+            _ => self.parse_leaf(id, node, value, st),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_array<'py>(
+        &self,
+        id: usize,
+        element: usize,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        if !(value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>()) {
+            invalid_type(id, "array", &value, st)?;
+            return Ok(value);
+        }
+        let saved_missing = std::mem::replace(&mut st.missing, false);
+        let mut out = Vec::with_capacity(value.len()?);
+        if let Ok(list) = value.cast::<PyList>() {
+            let element_node = &self.nodes[element];
+            for (i, item) in list.iter().enumerate() {
+                if Self::quick_ok(element_node, &item) {
+                    out.push(item);
+                    continue;
+                }
+                st.path.push(PathSeg::Index(i));
+                let r = self.run_node(element, item, st);
+                st.path.pop();
+                out.push(r?);
+            }
+        } else {
+            for (i, item) in value.try_iter()?.enumerate() {
+                st.path.push(PathSeg::Index(i));
+                let r = self.run_node(element, item?, st);
+                st.path.pop();
+                out.push(r?);
+            }
+        }
+        st.missing = saved_missing;
+        Ok(PyList::new(py, out)?.into_any())
+    }
+
+    #[inline(never)]
+    fn parse_tuple<'py>(
+        &self,
+        id: usize,
+        items: &[usize],
+        optional: &[bool],
+        rest: Option<usize>,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        if !(value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>()) {
+            invalid_type(id, "tuple", &value, st)?;
+            return Ok(value);
+        }
+        let input: Vec<Bound<'py, PyAny>> = value.try_iter()?.collect::<PyResult<_>>()?;
+        let optional_tail = optional.iter().rev().take_while(|o| **o).count();
+        if input.len() > items.len() && rest.is_none() {
+            wrong_length(st, id, "too_big", &value, "maximum", items.len())?;
+        }
+        if input.len() < items.len() - optional_tail {
+            let minimum = items.len() - optional_tail;
+            wrong_length(st, id, "too_small", &value, "minimum", minimum)?;
+            return Ok(value);
+        }
+        let mut out = Vec::with_capacity(input.len());
+        let saved_missing = std::mem::replace(&mut st.missing, false);
+        for (i, item_node) in items.iter().enumerate() {
+            st.path.push(PathSeg::Index(i));
+            let r = if i < input.len() {
+                st.missing = false;
+                self.run_node(*item_node, input[i].clone(), st)
+            } else if optional[i] {
+                st.path.pop();
+                continue;
+            } else {
+                st.missing = true;
+                let r = self.run_node(*item_node, py.None().into_bound(py), st);
+                st.missing = false;
+                r
+            };
+            st.path.pop();
+            out.push(r?);
+        }
+        if let Some(rest) = rest {
+            for (i, item) in input.iter().enumerate().skip(items.len()) {
+                st.path.push(PathSeg::Index(i));
+                let r = self.run_node(rest, item.clone(), st);
+                st.path.pop();
+                out.push(r?);
+            }
+        }
+        st.missing = saved_missing;
+        Ok(PyTuple::new(py, out)?.into_any())
+    }
+
+    #[inline(never)]
+    fn parse_object<'py>(
+        &self,
+        id: usize,
+        fields: &[Field],
+        catchall: &Catchall,
+        cls: Option<&Py<PyAny>>,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        let Some(input) = self.as_mapping(&value, st)? else {
+            invalid_type(id, "object", &value, st)?;
+            return Ok(value);
+        };
+        let dict = input.cast::<PyDict>().ok();
+        let out = PyDict::new(py);
+        let start = st.issues.len();
+        let saved_missing = std::mem::replace(&mut st.missing, false);
+        let mut present_fields = 0usize;
+        for field in fields {
+            let name = field.name.bind(py);
+            let present = match dict {
+                Some(d) => d.get_item(name)?,
+                None => {
+                    if input.contains(name)? {
+                        Some(input.get_item(name)?)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(child) = &present {
+                present_fields += 1;
+                if Self::quick_ok(&self.nodes[field.node], child) {
+                    out.set_item(name, child)?;
+                    continue;
+                }
+            }
+            let missing = present.is_none();
+            if missing && field.optin == Rung::Optional && field.optout_optional {
+                continue;
+            }
+            let child = present.unwrap_or_else(|| py.None().into_bound(py));
+            st.path.push(PathSeg::Key(name.clone().into_any()));
+            st.missing = missing;
+            let r = self.run_node(field.node, child, st);
+            st.missing = false;
+            st.path.pop();
+            let r = r?;
+            if missing && r.is_none() {
+                continue;
+            }
+            out.set_item(name, r)?;
+        }
+        // Every input key is a field when the counts match, so most inputs skip the scan.
+        if !matches!(catchall, Catchall::Strip) && input.len()? != present_fields {
+            let is_field = |key: &Bound<'py, PyAny>| {
+                key.cast::<PyString>()
+                    .ok()
+                    .and_then(|k| k.to_str().ok())
+                    .is_some_and(|k| fields.iter().any(|f| f.key == k))
+            };
+            let mut extra: Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> = Vec::new();
+            if let Some(d) = dict {
+                for (key, v) in d.iter() {
+                    if !is_field(&key) {
+                        extra.push((key, v));
+                    }
+                }
+            } else {
+                for item in input.items()?.iter() {
+                    let key = item.get_item(0)?;
+                    if !is_field(&key) {
+                        extra.push((key, item.get_item(1)?));
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                match catchall {
+                    Catchall::Strict => {
+                        unrecognized_keys(st, id, &value, &extra)?;
+                    }
+                    Catchall::Loose => {
+                        for (k, v) in extra {
+                            out.set_item(k, v)?;
+                        }
+                    }
+                    Catchall::Schema(node) => {
+                        for (k, v) in extra {
+                            st.path.push(PathSeg::Key(k.clone()));
+                            let r = self.run_node(*node, v, st);
+                            st.path.pop();
+                            out.set_item(k, r?)?;
+                        }
+                    }
+                    Catchall::Strip => {}
+                }
+            }
+        }
+        st.missing = saved_missing;
+        match cls {
+            // Same result as ``Object._from_dict``, without a Python call per object. An
+            // aborted object stays a dict (as in the Python engine): its value is discarded.
+            Some(cls) if !st.aborted(start) => {
+                let instance = self.helpers.object_new.bind(py).call1((cls.bind(py),))?;
+                self.helpers.object_setattr.bind(py).call1((
+                    &instance,
+                    pyo3::intern!(py, "__dict__"),
+                    out,
+                ))?;
+                Ok(instance)
+            }
+            _ => Ok(out.into_any()),
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn parse_record<'py>(
+        &self,
+        id: usize,
+        key: usize,
+        value_node: usize,
+        mode: RecordMode,
+        exhaustive: Option<&[Py<PyAny>]>,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        let Some(input) = self.as_mapping(&value, st)? else {
+            invalid_type(id, "record", &value, st)?;
+            return Ok(value);
+        };
+        let out = PyDict::new(py);
+        let saved_missing = std::mem::replace(&mut st.missing, false);
+        let enum_type = self.helpers.enum_type.bind(py);
+        if let (Some(values), false) = (exhaustive, mode == RecordMode::Partial) {
+            for k in values {
+                let k = k.bind(py);
+                let present = input.contains(k)?;
+                let child = if present {
+                    input.get_item(k)?
+                } else {
+                    py.None().into_bound(py)
+                };
+                st.path.push(PathSeg::Key(k.clone()));
+                st.missing = !present;
+                let r = self.run_node(value_node, child, st);
+                st.missing = false;
+                st.path.pop();
+                let r = r?;
+                if !present && r.is_none() {
+                    continue;
+                }
+                out.set_item(k, r)?;
+            }
+            let mut extra = Vec::new();
+            for item in input.items()?.iter() {
+                let k = item.get_item(0)?;
+                let mut known = false;
+                for v in values {
+                    if literal_equal(&k, v.bind(py), enum_type)? {
+                        known = true;
+                        break;
+                    }
+                }
+                if !known {
+                    extra.push((k, item.get_item(1)?));
+                }
+            }
+            if !extra.is_empty() {
+                if mode == RecordMode::Loose {
+                    for (k, v) in extra {
+                        out.set_item(k, v)?;
+                    }
+                } else {
+                    unrecognized_keys(st, id, &value, &extra)?;
+                }
+            }
+            st.missing = saved_missing;
+            return Ok(out.into_any());
+        }
+        let entries: Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> =
+            if let Ok(d) = value.cast::<PyDict>() {
+                d.iter().collect()
+            } else {
+                input
+                    .items()?
+                    .iter()
+                    .map(|item| Ok((item.get_item(0)?, item.get_item(1)?)))
+                    .collect::<PyResult<_>>()?
+            };
+        let (key_node, value_node_ref) = (&self.nodes[key], &self.nodes[value_node]);
+        for (k, v) in entries {
+            if Self::quick_ok(key_node, &k) && Self::quick_ok(value_node_ref, &v) {
+                out.set_item(&k, &v)?;
+                continue;
+            }
+            // Key issues are collected apart (as in a forked state) without cloning the path.
+            let before = st.issues.len();
+            let key_out = self.run_node(key, k.clone(), st)?;
+            if st.issues.len() != before {
+                let key_issues = st.issues.split_off(before);
+                if mode == RecordMode::Loose {
+                    out.set_item(&k, &v)?;
+                    continue;
+                }
+                self.invalid_key(st, id, "record", &k, &k, &key_issues)?;
+                out.set_item(&k, &v)?;
+                continue;
+            }
+            st.path.push(PathSeg::Key(k.clone()));
+            let r = self.run_node(value_node, v, st);
+            st.path.pop();
+            out.set_item(key_out, r?)?;
+        }
+        st.missing = saved_missing;
+        Ok(out.into_any())
+    }
+
+    #[inline(never)]
+    fn parse_map<'py>(
+        &self,
+        id: usize,
+        key: usize,
+        value_node: usize,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        let Some(input) = self.as_mapping(&value, st)? else {
+            invalid_type(id, "map", &value, st)?;
+            return Ok(value);
+        };
+        let out = PyDict::new(py);
+        let saved_missing = std::mem::replace(&mut st.missing, false);
+        for item in input.items()?.iter() {
+            let k = item.get_item(0)?;
+            let v = item.get_item(1)?;
+            st.path.push(PathSeg::Key(k.clone()));
+            let mut key_state = st.fork();
+            let key_out = self.run_node(key, k.clone(), &mut key_state);
+            let mut value_state = st.fork();
+            let value_out = self.run_node(value_node, v, &mut value_state);
+            st.path.pop();
+            let (key_out, value_out) = (key_out?, value_out?);
+            if !key_state.issues.is_empty() {
+                self.invalid_key(st, id, "map", &value, &k, &key_state.issues)?;
+            }
+            let value_ok = value_state.issues.is_empty();
+            st.merge(value_state);
+            if key_state.issues.is_empty() && value_ok {
+                out.set_item(key_out, value_out)?;
+            }
+        }
+        st.missing = saved_missing;
+        Ok(out.into_any())
+    }
+
+    #[inline(never)]
+    fn parse_set<'py>(
+        &self,
+        id: usize,
+        value_node: usize,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        let is_frozen = value.is_instance_of::<PyFrozenSet>();
+        if !(value.is_instance_of::<PySet>() || is_frozen) {
+            invalid_type(id, "set", &value, st)?;
+            return Ok(value);
+        }
+        let mut out = Vec::new();
+        for item in value.try_iter()? {
+            let mut sub = st.fork();
+            let r = self.run_node(value_node, item?, &mut sub)?;
+            if sub.issues.is_empty() {
+                out.push(r);
+            } else {
+                self.invalid_element(st, id, &value, &sub.issues)?;
+            }
+        }
+        if is_frozen {
+            Ok(PyFrozenSet::new(py, out.iter())?.into_any())
+        } else {
+            Ok(PySet::new(py, out.iter())?.into_any())
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn parse_discriminated<'py>(
+        &self,
+        id: usize,
+        disc: &Py<PyString>,
+        options: &[(Vec<Py<PyAny>>, usize)],
+        all: &[Py<PyAny>],
+        fallback: bool,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        let Some(input) = self.as_mapping(&value, st)? else {
+            invalid_type(id, "object", &value, st)?;
+            return Ok(value);
+        };
+        let disc = disc.bind(py);
+        let disc_value = if input.contains(disc)? {
+            input.get_item(disc)?
+        } else {
+            py.None().into_bound(py)
+        };
+        let enum_type = self.helpers.enum_type.bind(py);
+        for (values, option) in options {
+            for v in values {
+                if literal_equal(&disc_value, v.bind(py), enum_type)? {
+                    st.missing = false;
+                    return self.run_node(*option, value, st);
+                }
+            }
+        }
+        if fallback {
+            let ids: Vec<usize> = options.iter().map(|(_, o)| *o).collect();
+            return self.run_union(id, &ids, false, value, st);
+        }
+        no_matching_option(st, id, &value, disc, all)?;
+        Ok(value)
+    }
+
+    #[inline(never)]
+    fn parse_default<'py>(
+        &self,
+        inner: usize,
+        default: &Py<PyAny>,
+        callable: bool,
+        prefault: bool,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        if st.backward {
+            return self.run_node(inner, value, st);
+        }
+        let resolve = |py: Python<'py>| -> PyResult<Bound<'py, PyAny>> {
+            if callable {
+                default.bind(py).call0()
+            } else {
+                Ok(default.bind(py).clone())
+            }
+        };
+        if prefault {
+            let input = if value.is_none() { resolve(py)? } else { value };
+            return self.run_node(inner, input, st);
+        }
+        if value.is_none() {
+            return resolve(py);
+        }
+        let r = self.run_node(inner, value, st)?;
+        if r.is_none() {
+            return resolve(py);
+        }
+        Ok(r)
+    }
+
+    #[inline(never)]
+    fn parse_catch<'py>(
+        &self,
+        inner: usize,
+        catch: &Py<PyAny>,
+        callable: bool,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
+        if st.backward {
+            return self.run_node(inner, value, st);
+        }
+        let mut sub = st.fork();
+        let r = self.run_node(inner, value.clone(), &mut sub)?;
+        if sub.issues.is_empty() {
+            return Ok(r);
+        }
+        if callable {
+            let nested = issues_to_list(py, &sub.issues, &st.issue_type, &self.nodes)?;
+            return self
+                .helpers
+                .catch_value
+                .bind(py)
+                .call1((catch.bind(py), nested, &value));
+        }
+        Ok(catch.bind(py).clone())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_key<'py>(
+        &self,
+        st: &mut State<'py>,
+        id: usize,
+        origin: &'static str,
+        input: &Bound<'py, PyAny>,
+        key: &Bound<'py, PyAny>,
+        issues: &[(RawIssue, bool)],
+    ) -> PyResult<()> {
+        let nested = issues_to_list(st.py, issues, &st.issue_type, &self.nodes)?;
+        Issue::new(st, id, "invalid_key", input, false)
+            .f("origin", origin)?
+            .f("issues", nested)?
+            .extra_path(key)
+            .push(st);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_element<'py>(
+        &self,
+        st: &mut State<'py>,
+        id: usize,
+        input: &Bound<'py, PyAny>,
+        issues: &[(RawIssue, bool)],
+    ) -> PyResult<()> {
+        let nested = issues_to_list(st.py, issues, &st.issue_type, &self.nodes)?;
+        Issue::new(st, id, "invalid_element", input, false)
+            .f("origin", "set")?
+            .f("issues", nested)?
+            .push(st);
+        Ok(())
     }
 
     fn as_mapping<'py>(
@@ -1812,6 +1946,62 @@ impl Engine {
     }
 }
 
+// The issues of containers are built out of line, to keep the frames of `Engine::parse_kind` small.
+
+#[cold]
+#[inline(never)]
+fn wrong_length<'py>(
+    st: &mut State<'py>,
+    id: usize,
+    code: &'static str,
+    value: &Bound<'py, PyAny>,
+    limit: &'static str,
+    length: usize,
+) -> PyResult<()> {
+    Issue::new(st, id, code, value, true)
+        .f("origin", "array")?
+        .f(limit, length)?
+        .f("inclusive", true)?
+        .push(st);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn unrecognized_keys<'py>(
+    st: &mut State<'py>,
+    id: usize,
+    value: &Bound<'py, PyAny>,
+    extra: &[(Bound<'py, PyAny>, Bound<'py, PyAny>)],
+) -> PyResult<()> {
+    let keys = PyList::new(st.py, extra.iter().map(|(k, _)| k))?;
+    Issue::new(st, id, "unrecognized_keys", value, false)
+        .f("keys", keys)?
+        .push(st);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn no_matching_option<'py>(
+    st: &mut State<'py>,
+    id: usize,
+    value: &Bound<'py, PyAny>,
+    discriminator: &Bound<'py, PyString>,
+    options: &[Py<PyAny>],
+) -> PyResult<()> {
+    let py = st.py;
+    Issue::new(st, id, "invalid_union", value, false)
+        .f("errors", PyList::empty(py))?
+        .f("note", "No matching discriminator")?
+        .f("discriminator", discriminator)?
+        .f("options", PyList::new(py, options.iter())?)?
+        .extra_path(&discriminator.clone().into_any())
+        .push(st);
+    Ok(())
+}
+
+#[inline(never)]
 fn invalid_type<'py>(
     id: usize,
     expected: impl IntoField,
