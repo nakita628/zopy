@@ -15,7 +15,7 @@ repository = "https://github.com/nakita628/zopy"
 pyo3 = "0.30"
 pyo3-build-config = { version = "0.30", features = ["resolve-config"] }
 regex = "1.11"
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 url = "2.5"
 base64 = "0.23"
 serde_json = "1.0"
