@@ -454,6 +454,7 @@ fn compile_py(
 }
 
 #[pymodule]
+#[allow(clippy::used_underscore_items)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Compiled>()?;
     m.add_class::<FastParse>()?;
