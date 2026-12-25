@@ -23,7 +23,7 @@ from ._util import (
     normalize_params,
 )
 from .core import Check, Payload, RefinementCtx, ZodType, _close, _takes_ctx, aborted, overwrite_check
-from .errors import ZodAsyncError, ZodEncodeError, ZodError
+from .errors import NestedErrors, ZodAsyncError, ZodEncodeError, ZodError, ZodIssue, limit_nested
 
 T = TypeVar("T")
 K = TypeVar("K")
@@ -59,6 +59,46 @@ def _then(result: Any, fn: Callable[[Any], Any]) -> Any:
 
         return chain()
     return fn(result)
+
+
+def _run_once(self: ZodType[Any], payload: Payload) -> Any:
+    """``_run`` of unions and pipes: once for all options of the unions around them.
+
+    The options of a union all read the same nested values. In a union that contains itself each
+    option would validate them again, and so would each option of the unions inside them: twice as
+    often with every level for two options.
+
+    Its issues are the same every time. Its output can have been changed in place, once a function of
+    an option got it: then it runs again, and a union goes straight to the option that took the value.
+    """
+    memo, key = payload.memo, payload.key(self)
+    if memo is None or key is None:
+        return ZodType._run(self, payload)
+    if key in memo.seen:
+        if memo.seen[key] is None:
+
+            async def again() -> Payload:
+                # The options are awaited one after another: the one that runs it first is done.
+                result = _run_once(self, payload)
+                return await result if is_awaitable(result) else result
+
+            return again()
+        out, issues, handed_out = memo.seen[key]
+        # Awaited options overlap: what one of them gets can still go to a function of another one.
+        if issues or (handed_out == memo.handed_out and not payload.ctx.async_):
+            payload.value = out
+            payload.issues.extend(issues)
+            return payload
+    start = len(payload.issues)
+
+    def keep(result: Payload) -> Payload:
+        memo.seen[key] = (result.value, result.issues[start:], memo.handed_out)
+        return result
+
+    result = ZodType._run(self, payload)
+    if is_awaitable(result):
+        memo.seen[key] = None
+    return _then(result, keep)
 
 
 def _invalid_type(payload: Payload, inst: Any, expected: str, **extra: Any) -> Payload:
@@ -1568,8 +1608,8 @@ class ZodRecord(ZodType[dict[K, V]], Generic[K, V]):
             elif extra:
                 payload.push(self, {"code": "unrecognized_keys", "keys": extra, "input": value})
             return self._finish(payload, results)
-        for k, v in value.items():
-            key_result = key_type._run(payload.sibling(k))
+        for i, (k, v) in enumerate(value.items()):
+            key_result = key_type._run(payload.sibling(k).derive(self, i))
             if is_awaitable(key_result):
                 raise TypeError("Async key schemas are not supported in records")
             if key_result.issues:
@@ -1652,7 +1692,8 @@ class ZodMap(ZodType[dict[K, V]], Generic[K, V]):
         value_type: ZodType[Any] = self._def["valueType"]
         results = []
         for k, v in value.items():
-            results.append((k, key_type._run(payload.child(k, k)), value_type._run(payload.child(v, k))))
+            key_result = key_type._run(payload.child(k, k).derive(self))
+            results.append((k, key_result, value_type._run(payload.child(v, k))))
 
         def finish(resolved: list[tuple[Any, Payload, Payload]]) -> Payload:
             out: dict[Any, Any] = {}
@@ -1727,7 +1768,7 @@ class ZodSet(ZodType[set[T]], Generic[T]):
         if not isinstance(value, (set, frozenset)):
             return _invalid_type(payload, self, "set")
         value_type: ZodType[Any] = self._def["valueType"]
-        results = [value_type._run(payload.sibling(item)) for item in value]
+        results = [value_type._run(payload.sibling(item).derive(self, i)) for i, item in enumerate(value)]
 
         def finish(resolved: list[Payload]) -> Payload:
             out: set[Any] = set()
@@ -1788,34 +1829,63 @@ class ZodSet(ZodType[set[T]], Generic[T]):
 
 class ZodUnion(ZodType[T], Generic[T]):
     _type = "union"
+    _run = _run_once
 
     def _parse(self, payload: Payload) -> Any:
-        options: list[ZodType[Any]] = self._def["options"]
-        results = [option._run(payload.sibling(payload.value)) for option in options]
+        memo, key = payload.memo, payload.key(self)
+        if memo is None or key not in memo.options:
+            return self._try_all(payload)
 
-        def finish(resolved: list[Payload]) -> Payload:
-            for r in resolved:
-                if not r.issues:
-                    payload.value = r.value
-                    return payload
-            nonaborted = [r for r in resolved if not aborted(r)]
-            if len(nonaborted) == 1:
-                payload.value = nonaborted[0].value
-                payload.merge(nonaborted[0])
-                return payload
-            payload.push(
-                self,
-                {
-                    "code": "invalid_union",
-                    "errors": [[dict(i) for i in r.issues] for r in resolved],
-                    "input": payload.value,
-                },
-            )
+        # It runs again to make a new output: the options before this one would fail again.
+        def finish(r: Payload) -> Any:
+            if r.issues:
+                return self._try_all(payload)
+            payload.value = r.value
             return payload
 
-        if any(is_awaitable(r) for r in results):
-            return _then(_await_all(results), finish)
-        return finish(cast("list[Payload]", results))
+        return _then(self._def["options"][memo.options[key]]._run(*payload.options(1)), finish)
+
+    def _try_all(self, payload: Payload) -> Any:
+        options: list[ZodType[Any]] = self._def["options"]
+        results: list[Any] = []
+        waiting = False
+        for option, p in zip(options, payload.options(len(options)), strict=True):
+            r = option._run(p)
+            results.append(r)
+            if is_awaitable(r):
+                waiting = True
+            elif not r.issues and not waiting and self._def.get("inclusive", True):
+                break  # the first one that takes the value
+            elif not aborted(r):
+                r.hand_out()  # may be the result: the next options must not change it
+        if waiting:
+            return _then(_await_all(results), lambda resolved: self._choose(payload, resolved))
+        return self._choose(payload, results)
+
+    def _choose(self, payload: Payload, results: list[Payload]) -> Payload:
+        for i, r in enumerate(results):
+            if not r.issues:
+                return self._take(payload, results, i)
+        nonaborted = [r for r in results if not aborted(r)]
+        if len(nonaborted) == 1:
+            payload.value = nonaborted[0].value
+            payload.merge(nonaborted[0])
+            return payload
+        return self._fail(payload, results)
+
+    def _take(self, payload: Payload, results: list[Payload], option: int) -> Payload:
+        key = payload.key(self)
+        if payload.memo is not None and key is not None:
+            payload.memo.options[key] = option
+        payload.value = results[option].value
+        return payload
+
+    def _fail(self, payload: Payload, results: list[Payload]) -> Payload:
+        errors = [[dict(i) for i in r.issues] for r in results]
+        raw = ZodIssue({"code": "invalid_union", "errors": errors, "input": payload.value})
+        # A function for the message gets no more than ends up in the error.
+        payload.push(self, raw if NestedErrors.fit(errors) else limit_nested(raw))["errors"] = errors
+        return payload
 
     @property
     def options(self) -> list[ZodType[T]]:
@@ -1839,40 +1909,23 @@ class ZodXor(ZodUnion[T]):
         super().__init__(**definition)
         self._def["inclusive"] = False
 
-    def _parse(self, payload: Payload) -> Any:
-        options: list[ZodType[Any]] = self._def["options"]
-        results = [option._run(payload.sibling(payload.value)) for option in options]
-
-        def finish(resolved: list[Payload]) -> Payload:
-            matches = [i for i, r in enumerate(resolved) if not r.issues]
-            if len(matches) == 1:
-                payload.value = resolved[matches[0]].value
-                return payload
-            if not matches:
-                payload.push(
-                    self,
-                    {
-                        "code": "invalid_union",
-                        "errors": [[dict(i) for i in r.issues] for r in resolved],
-                        "input": payload.value,
-                    },
-                )
-                return payload
-            payload.push(
-                self,
-                {
-                    "code": "invalid_union",
-                    "errors": [],
-                    "inclusive": False,
-                    "matches": matches,
-                    "input": payload.value,
-                },
-            )
-            return payload
-
-        if any(is_awaitable(r) for r in results):
-            return _then(_await_all(results), finish)
-        return finish(cast("list[Payload]", results))
+    def _choose(self, payload: Payload, results: list[Payload]) -> Payload:
+        matches = [i for i, r in enumerate(results) if not r.issues]
+        if len(matches) == 1:
+            return self._take(payload, results, matches[0])
+        if not matches:
+            return self._fail(payload, results)
+        payload.push(
+            self,
+            {
+                "code": "invalid_union",
+                "errors": [],
+                "inclusive": False,
+                "matches": matches,
+                "input": payload.value,
+            },
+        )
+        return payload
 
 
 def _discriminator_values(schema: ZodType[Any]) -> list[Any] | None:
@@ -2121,6 +2174,7 @@ class ZodPrefault(ZodDefault[T]):
             return inner._run(payload)
         if payload.value is None:
             payload.value = _resolve_default(self._def["defaultValue"])
+            payload.derive(self)
         return inner._run(payload)
 
 
@@ -2137,7 +2191,8 @@ class ZodCatch(_Wrapper[T]):
             if r.issues:
                 catch_value = self._def["catchValue"]
                 if callable(catch_value) and not isinstance(catch_value, ZodType):
-                    ctx = AttrDict(error=ZodError(list(r.issues)), input=payload.value, issues=list(r.issues))
+                    issues = [limit_nested(i) for i in r.issues]
+                    ctx = AttrDict(error=ZodError(issues), input=payload.value, issues=list(issues))
                     payload.value = catch_value(ctx)
                 else:
                     payload.value = catch_value
@@ -2186,6 +2241,7 @@ class ZodReadonly(_Wrapper[T]):
         result = inner._run(payload)
 
         def finish(r: Payload) -> Payload:
+            r.hand_out()  # an object is frozen in place
             r.value = _freeze(r.value)
             return r
 
@@ -2256,13 +2312,15 @@ def _stop_pipe(payload: Payload, start: int) -> bool:
     next side runs, and aborts the payload (so the pipe's own checks are skipped too)."""
     if len(payload.issues) <= start:
         return False
-    for issue in payload.issues[start:]:
-        issue.pop("continue", None)
+    # New objects: a union can have kept these ones for its other options.
+    for i, issue in enumerate(payload.issues[start:], start):
+        payload.issues[i] = ZodIssue({k: v for k, v in issue.items() if k != "continue"})
     return True
 
 
 class ZodPipe(ZodType[T], Generic[T]):
     _type = "pipe"
+    _run = _run_once
 
     def _parse(self, payload: Payload) -> Any:
         left: ZodType[Any] = self._def["in_"]
@@ -2275,7 +2333,7 @@ class ZodPipe(ZodType[T], Generic[T]):
         def finish(l: Payload) -> Any:
             if _stop_pipe(l, start):
                 return l
-            return right._run(l)
+            return right._run(l.derive(self))
 
         return _then(result, finish)
 
@@ -2322,7 +2380,7 @@ class ZodCodec(ZodPipe[T]):
                 if _stop_pipe(l, start):
                     return l
                 l.value = out
-                return second._run(l)
+                return second._run(l.derive(self))
 
             return _then(transformed, after)
 
@@ -2401,7 +2459,7 @@ def property_check(key: Any, schema: ZodType[Any]) -> Check:
 
     def run(payload: Payload, check: Check, inst: Any) -> Any:
         present, prop = _get_property(payload.value, key)
-        child = payload.child(prop, key, missing=not present)
+        child = payload.child(prop, key, missing=not present).derive(check)
         result = schema._run(child)
 
         def finish(r: Payload) -> None:

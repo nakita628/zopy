@@ -1,8 +1,13 @@
 //! The validation engine: walks a compiled node tree over Python objects.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::rc::Rc;
+use std::sync::Arc;
 
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyRecursionError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMapping, PySet, PyString, PyTuple,
@@ -219,9 +224,26 @@ pub enum RawIssue {
     },
     /// Issues made by Python (fallback schemas and checks) arrive as dicts.
     Dict(Py<PyDict>),
+    /// An issue that is also kept in a [`Memo`].
+    Shared(Arc<RawIssue>),
 }
 
 impl RawIssue {
+    /// The issue itself, whether it is shared or not.
+    pub fn issue(&self) -> &RawIssue {
+        match self {
+            RawIssue::Shared(issue) => issue,
+            issue => issue,
+        }
+    }
+
+    fn into_shared(self) -> Arc<RawIssue> {
+        match self {
+            RawIssue::Shared(issue) => issue,
+            issue => Arc::new(issue),
+        }
+    }
+
     /// The issue as a `ZodIssue` dict (`issue_type`): `code`, `path`, `input`, `_node`, then fields.
     pub fn to_dict<'py>(
         &self,
@@ -244,6 +266,9 @@ impl RawIssue {
     ) -> PyResult<Bound<'py, PyDict>> {
         let (code, path, input, node, received_undefined, fields, check, node_values) = match self {
             RawIssue::Dict(dict) => return Ok(dict.bind(py).clone()),
+            RawIssue::Shared(issue) => {
+                return issue.to_dict_with(py, issue_type, nodes, with_input, with_node)
+            }
             RawIssue::Built {
                 code,
                 path,
@@ -370,6 +395,145 @@ fn check_fields(
     Ok(())
 }
 
+/// The stack a parse may use: half of the smallest one that Python gives to a thread, 1 MB with musl
+/// and 2 MB elsewhere. The other half is for the caller and for callbacks. A level of a value takes
+/// 0.7 kB (arrays) to 2.7 kB (objects in unions, with a default).
+const MAX_STACK: usize = if cfg!(target_env = "musl") {
+    512 * 1024
+} else {
+    1024 * 1024
+};
+
+thread_local! {
+    /// The place on the stack where the outermost parse of this thread began (0: none is running).
+    static OUTERMOST: Cell<usize> = const { Cell::new(0) };
+}
+
+/// An address in the stack frame of the caller.
+#[inline]
+fn stack_address() -> usize {
+    let here = 0u8;
+    std::hint::black_box(std::ptr::from_ref(&here)) as usize
+}
+
+/// The stack of one parse, measured from where the outermost parse of the thread began: a callback
+/// of a parse can start another one (`transform(lambda v: Node.parse(v))`), and so on for every level.
+#[derive(Debug)]
+pub struct Stack {
+    top: usize,
+    outer: usize,
+}
+
+impl Stack {
+    pub fn enter() -> Self {
+        // The stack grows down, so an outer parse began at a higher address. A lower one was left by
+        // a greenlet that has not finished its parse: it says nothing about this one.
+        let outer = OUTERMOST.get();
+        let top = outer.max(stack_address());
+        OUTERMOST.set(top);
+        Stack { top, outer }
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        OUTERMOST.set(self.outer);
+    }
+}
+
+#[cold]
+fn too_deep() -> PyErr {
+    PyRecursionError::new_err("maximum recursion depth exceeded while validating a nested value")
+}
+
+/// What the unions and pipes inside an option of a union gave, until the outermost union is done.
+///
+/// The options of a union all read the same nested values. In a union that contains itself each
+/// option would validate them again, and so would each option of the unions inside them: twice as
+/// often with every level for two options. A schema that does not contain itself has no use for it.
+#[derive(Default)]
+struct Memo<'py> {
+    /// By node and place, see [`UnionScope`].
+    seen: HashMap<(usize, u64), Seen<'py>>,
+    /// The option of a union that took the value.
+    options: HashMap<(usize, u64), usize>,
+    /// How many containers functions of the schema have got, see [`State::hand_out`].
+    handed_out: usize,
+    /// A number for each key on a path, see [`Memo::number`].
+    keys: Option<Bound<'py, PyDict>>,
+    numbers: usize,
+    hasher: RandomState,
+}
+
+impl<'py> Memo<'py> {
+    /// Equal keys have one number: two options can have different objects for the same name. The hash
+    /// of a key does not do, as -1 and -2 have the same one.
+    fn number(&mut self, key: &Bound<'py, PyAny>) -> usize {
+        let keys = self.keys.get_or_insert_with(|| PyDict::new(key.py()));
+        if let Ok(Some(number)) = keys.get_item(key) {
+            if let Ok(number) = number.extract() {
+                return number;
+            }
+        }
+        self.numbers += 1;
+        // A key that cannot be in a dict is another one each time.
+        let _ = keys.set_item(key, self.numbers);
+        self.numbers
+    }
+}
+
+struct Seen<'py> {
+    out: Bound<'py, PyAny>,
+    issues: Vec<(Arc<RawIssue>, bool)>,
+    /// [`Memo::handed_out`] at that time.
+    handed_out: usize,
+}
+
+impl Seen<'_> {
+    fn issues(&self) -> impl Iterator<Item = (RawIssue, bool)> + '_ {
+        let shared =
+            |(issue, cont): &(Arc<RawIssue>, bool)| (RawIssue::Shared(Arc::clone(issue)), *cont);
+        self.issues.iter().map(shared)
+    }
+}
+
+/// A node that has to run, see [`State::recall`].
+struct Run<'py> {
+    key: (usize, u64),
+    /// The number of issues and the scope before it.
+    start: usize,
+    around: Option<UnionScope<'py>>,
+}
+
+/// Where in the input the options of a union are.
+#[derive(Clone)]
+struct UnionScope<'py> {
+    memo: Rc<RefCell<Memo<'py>>>,
+    /// A hash of the first `depth` steps of the path, and of what was made of the values there, see
+    /// [`State::derive`].
+    place: u64,
+    depth: usize,
+}
+
+impl<'py> UnionScope<'py> {
+    /// The scope at `path`, which goes on from here.
+    fn at(&self, path: &[PathSeg<'py>]) -> Self {
+        let mut memo = self.memo.borrow_mut();
+        let steps = path[self.depth..].iter();
+        UnionScope {
+            memo: Rc::clone(&self.memo),
+            place: steps.fold(self.place, |place, seg| match seg {
+                PathSeg::Index(i) => memo.hasher.hash_one((place, *i)),
+                PathSeg::Key(key) => {
+                    let number = memo.number(key);
+                    memo.hasher.hash_one((place, "key", number))
+                }
+            }),
+            depth: path.len(),
+        }
+    }
+}
+
 pub struct State<'py> {
     pub py: Python<'py>,
     pub issues: Vec<(RawIssue, bool)>,
@@ -379,9 +543,32 @@ pub struct State<'py> {
     pub missing: bool,
     /// `zopy.errors.ZodIssue`; issues are created as instances so they can be finished in place.
     pub issue_type: Bound<'py, PyAny>,
+    /// Where on the stack the parse began, see [`Stack`].
+    stack_top: usize,
+    /// Set inside the options of a union.
+    scope: Option<UnionScope<'py>>,
 }
 
 impl<'py> State<'py> {
+    pub fn new(
+        ctx: Bound<'py, PyAny>,
+        backward: bool,
+        issue_type: Bound<'py, PyAny>,
+        stack: &Stack,
+    ) -> Self {
+        State {
+            py: ctx.py(),
+            issues: Vec::new(),
+            path: Vec::new(),
+            ctx,
+            backward,
+            missing: false,
+            issue_type,
+            stack_top: stack.top,
+            scope: None,
+        }
+    }
+
     fn aborted(&self, start: usize) -> bool {
         self.issues[start..].iter().any(|(_, cont)| !cont)
     }
@@ -410,8 +597,12 @@ impl<'py> State<'py> {
         PyList::new(py, items)
     }
 
-    fn fork(&self) -> State<'py> {
-        State {
+    /// A state of its own for a value whose issues may be dropped. It is boxed to leave the stack
+    /// to the nested values.
+    #[allow(clippy::unnecessary_box_returns)]
+    #[inline(never)]
+    fn fork(&self) -> Box<State<'py>> {
+        Box::new(State {
             py: self.py,
             issues: Vec::new(),
             path: self.path.clone(),
@@ -419,11 +610,108 @@ impl<'py> State<'py> {
             backward: self.backward,
             missing: false,
             issue_type: self.issue_type.clone(),
+            stack_top: self.stack_top,
+            scope: self.scope.clone(),
+        })
+    }
+
+    /// The scope for the options of a union at the current path.
+    fn union_scope(&self) -> UnionScope<'py> {
+        match &self.scope {
+            Some(scope) => scope.at(&self.path),
+            None => UnionScope {
+                memo: Rc::default(),
+                place: 0,
+                depth: self.path.len(),
+            },
         }
     }
 
-    fn merge(&mut self, other: State<'py>) {
-        self.issues.extend(other.issues);
+    /// Go on with another value than the one at the current path: the node `id` made it, or took it
+    /// from there as number `index`. Gives the scope to go back to.
+    fn derive(&mut self, id: usize, index: usize) -> Option<UnionScope<'py>> {
+        let scope = self.scope.as_ref().map(|scope| {
+            let mut scope = scope.at(&self.path);
+            let hash = (scope.place, "from", id, index);
+            scope.place = scope.memo.borrow().hasher.hash_one(hash);
+            scope
+        });
+        std::mem::replace(&mut self.scope, scope)
+    }
+
+    /// A function of the schema gets `value`, and can change it and what is inside in place.
+    fn hand_out(&self, value: &Bound<'py, PyAny>) {
+        if let Some(scope) = &self.scope {
+            if !is_scalar(value) {
+                scope.memo.borrow_mut().handed_out += 1;
+            }
+        }
+    }
+
+    /// The union may end up with `out`, what this option gave: the next options must not change it.
+    fn keep(&self, out: &Bound<'py, PyAny>) {
+        if !self.aborted(0) {
+            self.hand_out(out);
+        }
+    }
+
+    /// What the node `id` gave at the current place, or `Err` when it has to run: for the first
+    /// time, or because its output can have been changed since then.
+    #[inline(never)]
+    fn recall(&mut self, id: usize) -> Result<Bound<'py, PyAny>, Run<'py>> {
+        let scope = self.union_scope();
+        let key = (id, scope.place);
+        {
+            let memo = scope.memo.borrow();
+            if let Some(seen) = memo.seen.get(&key) {
+                if !seen.issues.is_empty() || seen.handed_out == memo.handed_out {
+                    self.issues.extend(seen.issues());
+                    return Ok(seen.out.clone());
+                }
+            }
+        }
+        Err(Run {
+            key,
+            start: self.issues.len(),
+            around: self.scope.replace(scope),
+        })
+    }
+
+    #[inline(never)]
+    fn remember(&mut self, run: Run<'py>, out: &Bound<'py, PyAny>) {
+        let Some(scope) = std::mem::replace(&mut self.scope, run.around) else {
+            return;
+        };
+        let mut memo = scope.memo.borrow_mut();
+        let issues = self.issues.drain(run.start..);
+        let seen = Seen {
+            out: out.clone(),
+            issues: issues
+                .map(|(issue, cont)| (issue.into_shared(), cont))
+                .collect(),
+            handed_out: memo.handed_out,
+        };
+        self.issues.extend(seen.issues());
+        memo.seen.insert(run.key, seen);
+    }
+
+    /// The option of the union `id` that took the value at the current place before.
+    fn known_option(&self, id: usize, value: &Bound<'py, PyAny>) -> Option<usize> {
+        let scope = self.scope.as_ref().filter(|_| !is_scalar(value))?;
+        let place = scope.at(&self.path).place;
+        let option = scope.memo.borrow().options.get(&(id, place)).copied();
+        option
+    }
+
+    fn took_option(&self, id: usize, value: &Bound<'py, PyAny>, option: usize) {
+        if let Some(scope) = self.scope.as_ref().filter(|_| !is_scalar(value)) {
+            let place = scope.at(&self.path).place;
+            scope.memo.borrow_mut().options.insert((id, place), option);
+        }
+    }
+
+    fn merge(&mut self, other: &mut State<'py>) {
+        self.issues.append(&mut other.issues);
     }
 
     fn merge_py_issues(&mut self, issues: &Bound<'py, PyAny>) -> PyResult<()> {
@@ -578,7 +866,17 @@ fn literal_equal(
 
 pub struct Engine {
     pub nodes: Vec<Node>,
+    /// The schema contains itself.
+    pub recursive: bool,
     pub helpers: Helpers,
+}
+
+/// A value with no other values inside.
+fn is_scalar(value: &Bound<'_, PyAny>) -> bool {
+    value.is_none()
+        || value.is_instance_of::<PyString>()
+        || value.is_instance_of::<PyInt>()
+        || value.is_instance_of::<PyFloat>()
 }
 
 impl Engine {
@@ -664,13 +962,63 @@ impl Engine {
         value: Bound<'py, PyAny>,
         st: &mut State<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if st.stack_top.saturating_sub(stack_address()) > MAX_STACK {
+            return Err(too_deep());
+        }
         let node = &self.nodes[id];
+        if st.scope.is_some() && node.remembered && !is_scalar(&value) {
+            return self.run_remembered(id, node, value, st);
+        }
+        self.run_fresh(id, node, value, st)
+    }
+
+    #[inline]
+    fn run_fresh<'py>(
+        &self,
+        id: usize,
+        node: &Node,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let start = st.issues.len();
         let value = self.parse_kind(id, node, value, st)?;
         if node.checks.is_empty() {
             return Ok(value);
         }
         self.run_checks(id, node, value, start, st)
+    }
+
+    /// Run a node once for all options of the unions around it, see [`Memo`].
+    #[inline(never)]
+    fn run_remembered<'py>(
+        &self,
+        id: usize,
+        node: &Node,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let run = match st.recall(id) {
+            Ok(out) => return Ok(out),
+            Err(run) => run,
+        };
+        let out = self.run_fresh(id, node, value, st)?;
+        st.remember(run, &out);
+        Ok(out)
+    }
+
+    /// Run a node on a value that `by` made from the one at the current path.
+    #[inline]
+    fn run_derived<'py>(
+        &self,
+        by: usize,
+        id: usize,
+        value: Bound<'py, PyAny>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let around = st.derive(by, 0);
+        let out = self.run_node(id, value, st)?;
+        st.scope = around;
+        Ok(out)
     }
 
     fn py_fallback<'py>(
@@ -681,6 +1029,7 @@ impl Engine {
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = st.py;
         let node = &self.nodes[id];
+        st.hand_out(value);
         let result = self.helpers.run_schema.bind(py).call1((
             node.schema.bind(py),
             value,
@@ -1027,7 +1376,7 @@ impl Engine {
                 value: default,
                 callable,
                 prefault,
-            } => self.parse_default(*inner, default, *callable, *prefault, value, st),
+            } => self.parse_default(id, *inner, default, *callable, *prefault, value, st),
             NodeKind::Catch {
                 inner,
                 value: catch,
@@ -1044,7 +1393,7 @@ impl Engine {
                 if st.stop_pipe(start) {
                     return Ok(r);
                 }
-                self.run_node(second, r, st)
+                self.run_derived(id, second, r, st)
             }
             NodeKind::Codec {
                 left,
@@ -1063,8 +1412,9 @@ impl Engine {
                 if st.stop_pipe(start) {
                     return Ok(r);
                 }
+                st.hand_out(&r);
                 let converted = convert.bind(py).call1((r,))?;
-                self.run_node(second, converted, st)
+                self.run_derived(id, second, converted, st)
             }
             _ => self.parse_leaf(id, node, value, st),
         }
@@ -1359,14 +1709,16 @@ impl Engine {
                     .collect::<PyResult<_>>()?
             };
         let (key_node, value_node_ref) = (&self.nodes[key], &self.nodes[value_node]);
-        for (k, v) in entries {
+        for (i, (k, v)) in entries.into_iter().enumerate() {
             if Self::quick_ok(key_node, &k) && Self::quick_ok(value_node_ref, &v) {
                 out.set_item(&k, &v)?;
                 continue;
             }
             // Key issues are collected apart (as in a forked state) without cloning the path.
             let before = st.issues.len();
+            let around = st.derive(id, i);
             let key_out = self.run_node(key, k.clone(), st)?;
+            st.scope = around;
             if st.issues.len() != before {
                 let key_issues = st.issues.split_off(before);
                 if mode == RecordMode::Loose {
@@ -1407,6 +1759,7 @@ impl Engine {
             let v = item.get_item(1)?;
             st.path.push(PathSeg::Key(k.clone()));
             let mut key_state = st.fork();
+            key_state.derive(id, 0);
             let key_out = self.run_node(key, k.clone(), &mut key_state);
             let mut value_state = st.fork();
             let value_out = self.run_node(value_node, v, &mut value_state);
@@ -1416,7 +1769,7 @@ impl Engine {
                 self.invalid_key(st, id, "map", &value, &k, &key_state.issues)?;
             }
             let value_ok = value_state.issues.is_empty();
-            st.merge(value_state);
+            st.merge(&mut value_state);
             if key_state.issues.is_empty() && value_ok {
                 out.set_item(key_out, value_out)?;
             }
@@ -1440,8 +1793,9 @@ impl Engine {
             return Ok(value);
         }
         let mut out = Vec::new();
-        for item in value.try_iter()? {
+        for (i, item) in value.try_iter()?.enumerate() {
             let mut sub = st.fork();
+            sub.derive(id, i);
             let r = self.run_node(value_node, item?, &mut sub)?;
             if sub.issues.is_empty() {
                 out.push(r);
@@ -1497,8 +1851,10 @@ impl Engine {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn parse_default<'py>(
         &self,
+        id: usize,
         inner: usize,
         default: &Py<PyAny>,
         callable: bool,
@@ -1518,8 +1874,10 @@ impl Engine {
             }
         };
         if prefault {
-            let input = if value.is_none() { resolve(py)? } else { value };
-            return self.run_node(inner, input, st);
+            if value.is_none() {
+                return self.run_derived(id, inner, resolve(py)?, st);
+            }
+            return self.run_node(inner, value, st);
         }
         if value.is_none() {
             return resolve(py);
@@ -1625,44 +1983,80 @@ impl Engine {
         value: Bound<'py, PyAny>,
         st: &mut State<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let py = st.py;
-        // Each option runs at most once; `None` marks one not run yet.
-        let mut ran: Vec<Option<(State<'py>, Bound<'py, PyAny>)>> =
-            Vec::with_capacity(options.len());
-        if exclusive {
-            ran.resize_with(options.len(), || None);
-        } else {
+        // The options that have run, by index: each runs at most once.
+        let mut ran = Vec::new();
+        let mut scope = None;
+        // It runs again to make a new output: the options before this one would fail again.
+        if let Some(option) = st.known_option(id, &value) {
+            let (sub, r) = self.run_option(options[option], &value, &mut scope, st)?;
+            if sub.issues.is_empty() {
+                return Ok(r);
+            }
+        }
+        if !exclusive {
             // First success wins. Options whose type check rejects `value` outright are skipped
             // (no issue objects built and thrown away); they only run if every option fails,
             // to report their issues.
-            for option in options {
+            for (i, option) in options.iter().enumerate() {
                 let node = &self.nodes[*option];
                 if Self::type_mismatch(node, &value) {
-                    ran.push(None);
                     continue;
                 }
                 if Self::quick_ok(node, &value) {
                     return Ok(value);
                 }
-                let mut sub = st.fork();
-                let r = self.run_node(*option, value.clone(), &mut sub)?;
+                let (sub, r) = self.run_option(*option, &value, &mut scope, st)?;
                 if sub.issues.is_empty() {
+                    st.took_option(id, &value, i);
                     return Ok(r);
                 }
-                ran.push(Some((sub, r)));
+                sub.keep(&r);
+                ran.push((i, (sub, r)));
             }
         }
-        let mut results: Vec<(State<'py>, Bound<'py, PyAny>)> = Vec::with_capacity(options.len());
-        for (option, done) in options.iter().zip(ran) {
-            let done = if let Some(done) = done {
+        let mut ran = ran.into_iter().peekable();
+        let mut results = Vec::with_capacity(options.len());
+        for (i, option) in options.iter().enumerate() {
+            let done = if let Some((_, done)) = ran.next_if(|(n, _)| *n == i) {
                 done
             } else {
-                let mut sub = st.fork();
-                let r = self.run_node(*option, value.clone(), &mut sub)?;
+                let (sub, r) = self.run_option(*option, &value, &mut scope, st)?;
+                sub.keep(&r);
                 (sub, r)
             };
             results.push(done);
         }
+        self.finish_union(id, exclusive, value, results, st)
+    }
+
+    /// Run one option of a union in a state of its own.
+    #[inline]
+    fn run_option<'py>(
+        &self,
+        option: usize,
+        value: &Bound<'py, PyAny>,
+        scope: &mut Option<UnionScope<'py>>,
+        st: &State<'py>,
+    ) -> PyResult<(Box<State<'py>>, Bound<'py, PyAny>)> {
+        let mut sub = st.fork();
+        if self.recursive {
+            sub.scope = Some(scope.get_or_insert_with(|| st.union_scope()).clone());
+        }
+        let out = self.run_node(option, value.clone(), &mut sub)?;
+        Ok((sub, out))
+    }
+
+    /// A union with no option that took the value at once: every option has run.
+    #[inline(never)]
+    fn finish_union<'py>(
+        &self,
+        id: usize,
+        exclusive: bool,
+        value: Bound<'py, PyAny>,
+        mut results: Vec<(Box<State<'py>>, Bound<'py, PyAny>)>,
+        st: &mut State<'py>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = st.py;
         if exclusive {
             let matches: Vec<usize> = results
                 .iter()
@@ -1671,6 +2065,7 @@ impl Engine {
                 .map(|(i, _)| i)
                 .collect();
             if matches.len() == 1 {
+                st.took_option(id, &value, matches[0]);
                 return Ok(results.swap_remove(matches[0]).1);
             }
             if matches.len() > 1 {
@@ -1689,8 +2084,8 @@ impl Engine {
                 .map(|(i, _)| i)
                 .collect();
             if nonaborted.len() == 1 {
-                let (sub, r) = results.swap_remove(nonaborted[0]);
-                st.merge(sub);
+                let (mut sub, r) = results.swap_remove(nonaborted[0]);
+                st.merge(&mut sub);
                 return Ok(r);
             }
         }
@@ -1933,6 +2328,7 @@ impl Engine {
         st: &mut State<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let py = st.py;
+        st.hand_out(value);
         let result = self.helpers.run_check.bind(py).call1((
             node.schema.bind(py),
             check_obj.bind(py),

@@ -436,6 +436,9 @@ Category.parse({"name": "root", "subcategories": [{"name": "leaf"}]}).subcategor
 # => "leaf"
 ```
 
+How many levels fit depends on the schema and the engine. A value that nests more deeply raises
+`RecursionError`, from `safeParse` too.
+
 ### Unknown keys
 
 Unknown keys are stripped by default. Choose another policy with the base class or a class keyword:
@@ -818,6 +821,9 @@ except z.ZodError as error:
 ```
 
 Issues leave out the input unless you pass `{"reportInput": True}` to the parse.
+
+The issue of a union has the issues of each option in `errors`. If those are more than 100, each
+failure is listed once, and an issue whose `errors` are left out for that reason has a `note`.
 
 ### Customizing errors
 

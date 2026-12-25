@@ -150,6 +150,70 @@ def finalize_issue(raw: Mapping[str, Any], ctx: Any, inst: Any) -> ZodIssue:
     return issue
 
 
+class NestedErrors:
+    """Which errors one failed union lists for the unions inside it.
+
+    Zod lists a failure under every option that met it. In a union that contains itself the list
+    then doubles with every level of the value (for two options): 14 levels make 250 MB of text.
+    So a list of more than ``LIMIT`` issues has each failure once, and ends after about that many.
+    """
+
+    __slots__ = ("left", "listed")
+
+    LIMIT = 100
+
+    def __init__(self, errors: list[list[Any]]) -> None:
+        self.left = self.LIMIT
+        self.listed: set[int] | None = None if self.fit(errors) else set()
+
+    @classmethod
+    def fit(cls, errors: list[list[Any]]) -> bool:
+        """Whether there are few enough to list all of them."""
+        count, stack = 0, list(errors)
+        while stack:
+            issues = stack.pop()
+            count += len(issues)
+            if count > cls.LIMIT:
+                return False
+            for issue in issues:
+                stack.extend(issue.get("errors") or ())
+                if issue.get("issues"):
+                    stack.append(issue["issues"])
+        return True
+
+    def lists(self, errors: list[list[Any]]) -> bool:
+        """Whether to list ``errors``, the lists of a union that is reached next."""
+        if self.listed is None:
+            return True
+        if self.left <= 0 or id(errors) in self.listed:
+            return False
+        self.listed.add(id(errors))
+        self.left -= sum(map(len, errors))
+        return True
+
+    @staticmethod
+    def leave_out(issue: dict[str, Any]) -> None:
+        issue["errors"] = []
+        issue["note"] = "Nested errors left out"
+
+
+def limit_nested(issue: ZodIssue, listing: NestedErrors | None = None) -> ZodIssue:
+    """A copy of an issue of the Python engine, where the options of a union share the issues inside,
+    see ``NestedErrors``."""
+    issue = ZodIssue(issue)
+    errors = issue.get("errors")
+    if errors:
+        listing = listing or NestedErrors(errors)
+        if listing.lists(errors):
+            issue["errors"] = [[dict(limit_nested(i, listing)) for i in option] for option in errors]
+        else:
+            listing.leave_out(issue)
+    issues = issue.get("issues")
+    if issues:
+        issue["issues"] = [dict(limit_nested(i, listing)) for i in issues]
+    return issue
+
+
 # --------------------------------------------------------------------------- #
 # ZodError
 # --------------------------------------------------------------------------- #
