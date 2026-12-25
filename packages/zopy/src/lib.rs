@@ -16,7 +16,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use run::{Engine, Helpers, RawIssue, State};
+use run::{Engine, Helpers, RawIssue, Stack, State};
 
 /// A compiled schema.
 #[pyclass(frozen, module = "zopy._core")]
@@ -141,7 +141,7 @@ impl Compiled {
             input,
             check,
             ..
-        } = raw
+        } = raw.issue()
         else {
             return Ok(None);
         };
@@ -171,15 +171,9 @@ impl Compiled {
         ctx: Bound<'py, PyAny>,
         backward: bool,
     ) -> PyResult<(Bound<'py, PyAny>, Vec<RawIssue>)> {
-        let mut state = State {
-            py,
-            issues: Vec::new(),
-            path: Vec::new(),
-            ctx,
-            backward,
-            missing: false,
-            issue_type: self.engine.helpers.issue_type.bind(py).clone(),
-        };
+        let stack = Stack::enter();
+        let issue_type = self.engine.helpers.issue_type.bind(py).clone();
+        let mut state = State::new(ctx, backward, issue_type, &stack);
         let value = self.engine.run_node(self.root, data, &mut state)?;
         Ok((
             value,
@@ -423,8 +417,9 @@ fn compile_py(
     nodes: &Bound<'_, PyList>,
     root: usize,
     helpers: &Bound<'_, PyDict>,
+    recursive: bool,
 ) -> PyResult<Compiled> {
-    let nodes = node::build_nodes(nodes)?;
+    let nodes = node::build_nodes(nodes, recursive)?;
     if root >= nodes.len() {
         return Err(PyValueError::new_err("root node out of range"));
     }
@@ -448,7 +443,11 @@ fn compile_py(
             .map(Bound::unbind),
     };
     Ok(Compiled {
-        engine: Engine { nodes, helpers },
+        engine: Engine {
+            nodes,
+            recursive,
+            helpers,
+        },
         root,
     })
 }

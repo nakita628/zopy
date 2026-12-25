@@ -43,7 +43,9 @@ class FastParse:
 def set_fast(enabled: bool) -> None:
     """Enable or disable every installed :class:`FastParse` (disabled ones call ``slow``)."""
 
-def compile(nodes: Sequence[Mapping[str, Any]], root: int, helpers: Mapping[str, Any]) -> Compiled: ...  # noqa: A001
+def compile(  # noqa: A001
+    nodes: Sequence[Mapping[str, Any]], root: int, helpers: Mapping[str, Any], recursive: bool
+) -> Compiled: ...
 
 __all__ = [
     "Compiled",

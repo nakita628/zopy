@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, S
 from typing import TYPE_CHECKING, Any, Generic, Literal, Never, NewType, Self, TypeVar, Union, overload
 
 from ._util import INVALID, is_awaitable, normalize_params
-from .errors import ZodAsyncError, ZodError, ZodIssue, finalize_issue
+from .errors import ZodAsyncError, ZodError, ZodIssue, finalize_issue, limit_nested
 
 if TYPE_CHECKING:
     from .declarative import Object
@@ -58,10 +58,25 @@ class ParseContext:
         self.direction = direction
 
 
-class Payload:
-    """Mutable parse state threaded through ``_parse`` (``ParsePayload`` in Zod 4)."""
+class Memo:
+    """What the unions and pipes inside the options of a union gave, until the outermost union is
+    done: see ``schemas._run_once``."""
 
-    __slots__ = ("ctx", "issues", "missing", "path", "value")
+    __slots__ = ("handed_out", "options", "seen")
+
+    def __init__(self) -> None:
+        self.seen: dict[Any, Any] = {}
+        self.options: dict[Any, int] = {}  # of a union, the option that took the value
+        self.handed_out = 0  # how many containers functions of the schema have got
+
+
+class Payload:
+    """Mutable parse state threaded through ``_parse`` (``ParsePayload`` in Zod 4).
+
+    Inside the options of a union, ``memo`` is set, and ``made`` tells what was made of the values on
+    the path (see ``derive``)."""
+
+    __slots__ = ("ctx", "issues", "made", "memo", "missing", "path", "value")
 
     def __init__(
         self,
@@ -70,18 +85,46 @@ class Payload:
         ctx: ParseContext,
         path: list[Any],
         missing: bool = False,
+        memo: Memo | None = None,
+        made: Any = None,
     ) -> None:
         self.value = value
         self.issues = issues if issues is not None else []
         self.ctx = ctx
         self.path = path
         self.missing = missing
+        self.memo = memo
+        self.made = made
 
     def child(self, value: Any, key: Any, *, missing: bool = False) -> Payload:
-        return Payload(value, [], self.ctx, [*self.path, key], missing)
+        return Payload(value, [], self.ctx, [*self.path, key], missing, self.memo, self.made)
 
     def sibling(self, value: Any) -> Payload:
-        return Payload(value, [], self.ctx, list(self.path))
+        return Payload(value, [], self.ctx, list(self.path), False, self.memo, self.made)
+
+    def options(self, count: int) -> list[Payload]:
+        """A payload for each option of a union. They share one memo, the one of the outermost union."""
+        memo = Memo() if self.memo is None else self.memo
+        return [
+            Payload(self.value, [], self.ctx, list(self.path), False, memo, self.made) for _ in range(count)
+        ]
+
+    def derive(self, by: Any, index: int = 0) -> Payload:
+        """The value is not the one at ``path``: ``by`` made it, or took it from there as number ``index``."""
+        if self.memo is not None:
+            self.made = (self.made, len(self.path), id(by), index)
+        return self
+
+    def hand_out(self) -> None:
+        """A function gets the value, and can change it and what is inside in place."""
+        if self.memo is not None and not _is_scalar(self.value):
+            self.memo.handed_out += 1
+
+    def key(self, inst: Any) -> Any:
+        """What ``memo`` knows a run of ``inst`` by. ``None`` if there is nothing to remember."""
+        if self.memo is None or _is_scalar(self.value):
+            return None
+        return (id(inst), self.made, tuple(self.path))
 
     def push(self, inst: Any, raw: Mapping[str, Any]) -> ZodIssue:
         issue = dict(raw)
@@ -95,6 +138,11 @@ class Payload:
     def merge(self, other: Payload) -> None:
         if other.issues:
             self.issues.extend(other.issues)
+
+
+def _is_scalar(value: Any) -> bool:
+    """A value with no other values inside."""
+    return value is None or isinstance(value, (str, int, float))
 
 
 def _close(awaitable: Any) -> None:
@@ -111,6 +159,11 @@ def _strip_internal(issues: list[ZodIssue]) -> list[ZodIssue]:
     for issue in issues:
         issue.pop("continue", None)
     return issues
+
+
+def _finish(payload: Payload) -> list[ZodIssue]:
+    """The issues of a failed parse as its caller gets them."""
+    return _strip_internal([limit_nested(issue) for issue in payload.issues])
 
 
 # --------------------------------------------------------------------------- #
@@ -165,6 +218,7 @@ class RefinementCtx:
         self._check = check
         self._schema = schema
         self.issues = _IssueList(self)
+        payload.hand_out()
 
     @property
     def value(self) -> Any:
@@ -570,7 +624,7 @@ class ZodType(Generic[Output]):
         result = self._run(Payload(data, [], ctx, []))
         if is_awaitable(result):
             raise ZodAsyncError()
-        return result.value, (ZodError(_strip_internal(result.issues)) if result.issues else None)
+        return result.value, (ZodError(_finish(result)) if result.issues else None)
 
     async def _parse_async(self, data: Any, ctx: ParseContext) -> Payload:
         result = self._run(Payload(data, [], ctx, []))
@@ -600,7 +654,7 @@ class ZodType(Generic[Output]):
         ctx = _ctx_from_params(params, kwargs, async_=True, direction="forward")
         payload = await self._parse_async(data, ctx)
         if payload.issues:
-            raise ZodError(_strip_internal(payload.issues))
+            raise ZodError(_finish(payload))
         return payload.value
 
     async def safeParseAsync(  # noqa: N802
@@ -609,7 +663,7 @@ class ZodType(Generic[Output]):
         ctx = _ctx_from_params(params, kwargs, async_=True, direction="forward")
         payload = await self._parse_async(data, ctx)
         if payload.issues:
-            return _failure(_strip_internal(payload.issues))
+            return _failure(_finish(payload))
         return _success(payload.value)
 
     # snake_case conveniences
@@ -654,7 +708,7 @@ class ZodType(Generic[Output]):
         ctx = _ctx_from_params(params, kwargs, async_=True, direction="backward")
         payload = await self._parse_async(data, ctx)
         if payload.issues:
-            raise ZodError(_strip_internal(payload.issues))
+            raise ZodError(_finish(payload))
         return payload.value
 
     async def safeDecodeAsync(  # noqa: N802
@@ -668,7 +722,7 @@ class ZodType(Generic[Output]):
         ctx = _ctx_from_params(params, kwargs, async_=True, direction="backward")
         payload = await self._parse_async(data, ctx)
         if payload.issues:
-            return _failure(_strip_internal(payload.issues))
+            return _failure(_finish(payload))
         return _success(payload.value)
 
     # -- checks / refinements --------------------------------------------- #
@@ -1004,6 +1058,7 @@ def custom_check(fn: Callable[[RefinementCtx], Any], params: Mapping[str, Any] |
 
 def overwrite_check(fn: Callable[[Any], Any], op: str | None = None, **params: Any) -> Check:
     def run(payload: Payload, check: Check, inst: Any) -> None:
+        payload.hand_out()
         payload.value = fn(payload.value)
 
     return Check("overwrite", run, params={"op": op, **params})
@@ -1011,7 +1066,7 @@ def overwrite_check(fn: Callable[[Any], Any], op: str | None = None, **params: A
 
 def _schema_as_check(schema: ZodType) -> Check:
     def run(payload: Payload, check: Check, inst: Any) -> Any:
-        result = schema._run(payload)
+        result = schema._run(payload.derive(check))
         if is_awaitable(result):
             return result
         return None

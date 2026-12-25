@@ -239,6 +239,9 @@ pub struct Node {
     pub schema: Py<PyAny>,
     /// The schema has its own `error`, so its issues need Python's message resolution.
     pub has_error: bool,
+    /// In a schema that contains itself: runs once per value inside the options of a union. These
+    /// are the unions, and the pipes, which can hand a new object to a union each time they run.
+    pub remembered: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -296,14 +299,14 @@ fn strings(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<String>> {
 // construction
 // ---------------------------------------------------------------------------
 
-pub fn build_nodes(nodes: &Bound<'_, PyList>) -> PyResult<Vec<Node>> {
+pub fn build_nodes(nodes: &Bound<'_, PyList>, recursive: bool) -> PyResult<Vec<Node>> {
     nodes
         .iter()
-        .map(|n| build_node(n.cast::<PyDict>()?))
+        .map(|n| build_node(n.cast::<PyDict>()?, recursive))
         .collect()
 }
 
-fn build_node(d: &Bound<'_, PyDict>) -> PyResult<Node> {
+fn build_node(d: &Bound<'_, PyDict>, recursive: bool) -> PyResult<Node> {
     let t = get_str(d, "t")?;
     let kind = match t.as_str() {
         "string" => NodeKind::Str {
@@ -483,9 +486,18 @@ fn build_node(d: &Bound<'_, PyDict>) -> PyResult<Node> {
             .collect::<PyResult<Vec<_>>>()?,
         None => Vec::new(),
     };
+    let remembered = recursive
+        && matches!(
+            kind,
+            NodeKind::Union { .. }
+                | NodeKind::Discriminated { .. }
+                | NodeKind::Pipe { .. }
+                | NodeKind::Codec { .. }
+        );
     Ok(Node {
         kind,
         checks,
+        remembered,
         schema: get(d, "schema")?.unbind(),
         has_error: get_bool(d, "has_error")?,
     })

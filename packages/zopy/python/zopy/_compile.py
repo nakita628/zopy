@@ -32,7 +32,7 @@ from .core import (
     _strip_internal,
     _takes_ctx,
 )
-from .errors import ZodAsyncError, ZodError, ZodIssue, _config, finalize_issue
+from .errors import NestedErrors, ZodAsyncError, ZodError, ZodIssue, _config, finalize_issue
 
 try:  # the Rust extension is a normal dependency, but keep working without it
     from zopy import _core as _zod_core
@@ -242,11 +242,15 @@ class _Compiler:
         self.nodes: list[dict[str, Any] | None] = []
         self.schemas: list[ZodType[Any]] = []
         self.ids: dict[int, int] = {}
+        self.recursive = False
 
     def node(self, schema: ZodType[Any]) -> int:
         key = id(schema)
         if key in self.ids:
-            return self.ids[key]
+            idx = self.ids[key]
+            if self.nodes[idx] is None:  # still being built: the schema contains itself
+                self.recursive = True
+            return idx
         if isinstance(schema, s.ZodLazy):
             inner = schema._inner
             idx = self.node(inner)
@@ -469,17 +473,26 @@ class CompiledSchema:
         self.compiled = compiled
         self.schemas = list(schemas)
 
-    def finalize(self, raw: Mapping[str, Any], ctx: ParseContext | None) -> ZodIssue:
+    def finalize(
+        self, raw: Mapping[str, Any], ctx: ParseContext | None, listing: NestedErrors | None = None
+    ) -> ZodIssue:
         issue = dict(raw)
         node = issue.pop("_node", None)
         inst = self.schemas[node] if node is not None else None
-        for key in ("errors", "issues"):
-            nested = issue.get(key)
-            if nested:
-                if key == "errors":
-                    issue[key] = [[dict(self.finalize(i, ctx)) for i in group] for group in nested]
-                else:
-                    issue[key] = [dict(self.finalize(i, ctx)) for i in nested]
+        errors = issue.get("errors")
+        if errors:
+            listing = listing or NestedErrors(errors)
+            if listing.lists(errors):
+                issue["errors"] = [
+                    [dict(self.finalize(i, ctx, listing)) for i in option] for option in errors
+                ]
+            else:
+                listing.leave_out(issue)
+                if inst is not None and callable(inst._def.get("error")):
+                    inst = None  # the function may read the errors
+        issues = issue.get("issues")
+        if issues:
+            issue["issues"] = [dict(self.finalize(i, ctx, listing)) for i in issues]
         if "message" in issue:  # produced by the Python engine; already finalized
             return issue if isinstance(issue, ZodIssue) else ZodIssue(issue)
         return finalize_issue(issue, ctx, inst)
@@ -531,7 +544,8 @@ def compile_schema(schema: ZodType[Any]) -> CompiledSchema:
         "build_slow": lambda raw_issues, ctx: holder["compiled"].build_slow(raw_issues, ctx),
     }
     nodes = cast("list[dict[str, Any]]", compiler.nodes)
-    compiled = CompiledSchema(_zod_core.compile(nodes, root, helpers), compiler.schemas)
+    core = _zod_core.compile(nodes, root, helpers, compiler.recursive)
+    compiled = CompiledSchema(core, compiler.schemas)
     holder["compiled"] = compiled
     return compiled
 
