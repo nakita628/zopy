@@ -721,3 +721,31 @@ def test_an_error_function_is_not_asked_about_errors_that_are_left_out():
     result = Tree.safeParse(nested(20, lambda child: {"kind": "b", "child": child}, "x"))
     assert result.error.issues[0]["message"] == "none of 3"
     assert set(asked) == {3}
+
+
+# -- checks of a lazy schema ------------------------------------------------------------------- #
+class LazyNode(z.Object):
+    value = z.number()
+    child = z.lazy(lambda: LazyNode).refine(lambda n: n.value > 0, "positive").nullable()
+
+
+def test_the_checks_of_a_lazy_schema_run(engine):
+    odd = z.lazy(lambda: z.number()).refine(lambda v: v % 2 == 1, "odd")
+
+    class Holder(z.Object):
+        items = z.array(odd)
+
+    assert [odd.safeParse(v).success for v in (1, 2, "x")] == [True, False, False]
+    assert [i["path"] for i in Holder.safeParse({"items": [1, 2, 4]}).error.issues] == [
+        ["items", 1],
+        ["items", 2],
+    ]
+    assert not odd.safeEncode(2).success
+    refused = z.lazy(lambda: z.string()).superRefine(lambda v, ctx: ctx.addIssue(f"not {v}"))
+    assert refused.safeParse("a").error.issues[0]["message"] == "not a"
+    assert z.lazy(lambda: z.string()).overwrite(str.upper).parse("a") == "A"
+
+
+def test_the_checks_of_a_lazy_schema_that_contains_itself_run_at_every_level(engine):
+    result = LazyNode.safeParse({"value": 0, "child": {"value": 1, "child": {"value": 0, "child": None}}})
+    assert [(i["path"], i["message"]) for i in result.error.issues] == [(["child", "child"], "positive")]

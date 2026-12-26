@@ -339,7 +339,7 @@ def treeifyError(error: Any, mapper: Callable[[ZodIssue], Any] | None = None) ->
         if issue.get("code") == "invalid_union" and issue.get("errors"):
             for sub in issue["errors"]:
                 for sub_issue in sub:
-                    process(ZodIssue(sub_issue), full_path + list(sub_issue.get("path") or []))
+                    process(ZodIssue(sub_issue), sub_issue.get("path") or [])  # from the root, as every path
             return
         curr = result
         for i, key in enumerate(full_path):

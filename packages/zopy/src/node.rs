@@ -202,6 +202,10 @@ pub enum NodeKind {
     NonOptional {
         inner: usize,
     },
+    /// `z.lazy(...)` with checks of its own.
+    Lazy {
+        inner: usize,
+    },
     Default {
         inner: usize,
         value: Py<PyAny>,
@@ -444,6 +448,9 @@ fn build_node(d: &Bound<'_, PyDict>, recursive: bool) -> PyResult<Node> {
             defaulted: get_bool(d, "defaulted")?,
         },
         "nonoptional" => NodeKind::NonOptional {
+            inner: get_usize(d, "inner")?,
+        },
+        "lazy" => NodeKind::Lazy {
             inner: get_usize(d, "inner")?,
         },
         "default" => NodeKind::Default {

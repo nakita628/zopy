@@ -232,6 +232,23 @@ def test_error_helpers():
     assert z.toDotPath(["a", 0, "b c"]) == 'a[0]["b c"]'
 
 
+def test_treeify_error_puts_the_issues_of_a_union_where_they_are():
+    class Circle(z.Object):
+        radius = z.number()
+
+    class Square(z.Object):
+        side = z.array(z.union([z.string(), z.number()]))
+
+    class Drawing(z.Object):
+        shapes = z.array(z.union([Circle, Square]))
+
+    tree = z.treeifyError(Drawing.safeParse({"shapes": [{"radius": "1", "side": [None]}]}).error)
+    assert list(tree["properties"]) == ["shapes"]
+    shape = tree["properties"]["shapes"]["items"][0]
+    assert shape["properties"]["radius"]["errors"] == ["Invalid input: expected number, received string"]
+    assert len(shape["properties"]["side"]["items"][0]["errors"]) == 2
+
+
 def test_z_import_styles():
     import zopy
     import zopy as z2
