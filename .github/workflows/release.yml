@@ -7,9 +7,6 @@
 # `workflow_run` is the trigger zizmor warns about because it hands a token to code from a pull
 # request when misused; here every job checks out the commit CI ran on (`head_sha`), only for a
 # `push` to main, and only the tag and release jobs can write, through the API.
-#
-# Interpreters are listed explicitly rather than found (--find-interpreter): runners may carry
-# Pythons newer than PyO3 supports.
 name: Release
 
 on:
@@ -90,95 +87,56 @@ jobs:
             echo "v$VERSION already fully released from $TAG_SHA; nothing to do for $HEAD_SHA"
             exit 0
           fi
+          # Not published, and tagged on an earlier commit of main: a run that tagged and then failed
+          # to publish. Nothing went out under the tag, so it moves to the commit this run publishes.
+          if [ "$UNPUBLISHED" = "true" ] &&
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$TAG_SHA...$HEAD_SHA" --jq .status)" = "ahead" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/v$VERSION" -f sha="$HEAD_SHA" -F force=true >/dev/null
+            echo "moved tag v$VERSION from $TAG_SHA to $HEAD_SHA: it was never published"
+            exit 0
+          fi
           echo "::error::v$VERSION already points to another commit ($TAG_SHA, expected $HEAD_SHA). Re-run the release workflow for $TAG_SHA, or bump the version in packages/zopy/pyproject.toml and push again"
           exit 1
 
-  linux:
+  # A job for each platform and Python, so that none waits for another one. The macOS wheels are built
+  # on Linux, with zig as the linker: it can take GitHub more than 15 minutes to find a free Mac, and
+  # then it cancels the job.
+  wheels:
+    name: Build (${{ matrix.platform.name }}, Python ${{ matrix.python }})
     needs: check
     if: github.event_name == 'workflow_dispatch' || needs.check.outputs.unpublished == 'true'
     runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
     strategy:
+      fail-fast: false
       matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
         platform:
-          - { runner: ubuntu-latest, target: x86_64 }
-          - { runner: ubuntu-24.04-arm, target: aarch64 }
+          - { name: linux-x86_64, runner: ubuntu-latest, target: x86_64 }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64 }
+          - { name: macos-x86_64, runner: ubuntu-latest, target: x86_64-apple-darwin, args: --zig }
+          - { name: macos-aarch64, runner: ubuntu-latest, target: aarch64-apple-darwin, args: --zig }
+          - { name: windows-x64, runner: windows-latest, target: x64 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.sha }}
           persist-credentials: false
+      # On Linux, maturin's containers have the interpreters, and maturin knows the ones of macOS.
+      - if: runner.os == 'Windows'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: packages/zopy
           target: ${{ matrix.platform.target }}
           manylinux: auto
-          args: --release --out dist --interpreter python3.11 python3.12 python3.13 python3.14
+          args: --release --out dist --interpreter python${{ matrix.python }} ${{ matrix.platform.args }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: wheels-linux-${{ matrix.platform.target }}
-          path: packages/zopy/dist
-
-  macos:
-    needs: check
-    if: github.event_name == 'workflow_dispatch' || needs.check.outputs.unpublished == 'true'
-    runs-on: ${{ matrix.platform.runner }}
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        platform:
-          - { runner: macos-15-intel, target: x86_64 }
-          - { runner: macos-15, target: aarch64 }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: |
-            3.11
-            3.12
-            3.13
-            3.14
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          working-directory: packages/zopy
-          target: ${{ matrix.platform.target }}
-          args: --release --out dist --interpreter python3.11 python3.12 python3.13 python3.14
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-macos-${{ matrix.platform.target }}
-          path: packages/zopy/dist
-
-  windows:
-    needs: check
-    if: github.event_name == 'workflow_dispatch' || needs.check.outputs.unpublished == 'true'
-    runs-on: windows-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.check.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: |
-            3.11
-            3.12
-            3.13
-            3.14
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          working-directory: packages/zopy
-          target: x64
-          args: --release --out dist --interpreter python3.11 python3.12 python3.13 python3.14
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-windows-x64
+          name: wheels-${{ matrix.platform.name }}-${{ matrix.python }}
           path: packages/zopy/dist
 
   sdist:
@@ -204,7 +162,7 @@ jobs:
 
   publish-testpypi:
     name: Publish to TestPyPI
-    needs: [linux, macos, windows, sdist]
+    needs: [wheels, sdist]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment:
@@ -224,7 +182,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: [check, tag, linux, macos, windows, sdist]
+    needs: [check, tag, wheels, sdist]
     if: github.event_name == 'workflow_run' && needs.check.outputs.unpublished == 'true'
     runs-on: ubuntu-latest
     environment:
@@ -248,7 +206,7 @@ jobs:
     if: >-
       !cancelled() && github.event_name == 'workflow_run' &&
       needs.check.result == 'success' && needs.tag.result == 'success' &&
-      (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+      (needs.publish.result == 'success' || needs.check.outputs.unpublished == 'false')
     runs-on: ubuntu-latest
     permissions:
       contents: write

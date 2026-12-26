@@ -114,7 +114,7 @@ def run() -> None:
 def _timings() -> None:
     section("Sample: speed (per parse, best of 7)")
 
-    def best(fn: Any, n: int = 5000) -> float:
+    def best(fn: Any, n: int = 500) -> float:
         fn()
         return min(timeit.repeat(fn, number=n, repeat=7)) / n * 1e6
 
