@@ -105,7 +105,7 @@ from .schemas import (
     property_check,
 )
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 _T = TypeVar("_T")
 _U = TypeVar("_U")

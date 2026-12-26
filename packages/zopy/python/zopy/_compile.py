@@ -251,7 +251,7 @@ class _Compiler:
             if self.nodes[idx] is None:  # still being built: the schema contains itself
                 self.recursive = True
             return idx
-        if isinstance(schema, s.ZodLazy):
+        if isinstance(schema, s.ZodLazy) and not schema._def["checks"]:
             inner = schema._inner
             idx = self.node(inner)
             self.ids[key] = idx
@@ -385,6 +385,8 @@ class _Compiler:
         if isinstance(schema, s.ZodNullable):
             inner = d["innerType"]
             return {"t": "nullable", "inner": self.node(inner), "defaulted": inner._optin == "defaulted"}
+        if isinstance(schema, s.ZodLazy):  # with checks of its own: `node` leaves the others out
+            return {"t": "lazy", "inner": self.node(schema._inner)}
         if isinstance(schema, s.ZodNonOptional):
             return {"t": "nonoptional", "inner": self.node(d["innerType"])}
         if isinstance(schema, s.ZodDefault):  # includes ZodPrefault

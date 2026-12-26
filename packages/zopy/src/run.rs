@@ -1363,6 +1363,7 @@ impl Engine {
                 }
                 self.run_node(*inner, value, st)
             }
+            NodeKind::Lazy { inner } => self.run_node(*inner, value, st),
             NodeKind::NonOptional { inner } => {
                 let start = st.issues.len();
                 let r = self.run_node(*inner, value, st)?;
